@@ -3,7 +3,6 @@
 #仓库地址：https://github.com/YXuuan/lan-printing_fork
 
 import os
-import re
 from flask import Flask, request, render_template_string, send_from_directory, send_file, redirect, url_for, flash, jsonify
 # 打印相关
 import win32print
@@ -540,15 +539,11 @@ def periodic_scan_cleanup():
         try:
             if os.path.exists(scan_folder):
                 files_to_check = []
-                empty_dirs = []
                 try:
-                    # 递归遍历 <IP>/<时间>/ 结构及根目录兼容文件
-                    for root, dirs, files in os.walk(scan_folder):
-                        for fname in files:
-                            fpath = os.path.join(root, fname)
+                    for fname in os.listdir(scan_folder):
+                        fpath = os.path.join(scan_folder, fname)
+                        if os.path.isfile(fpath):
                             files_to_check.append((fpath, fname))
-                        if root != scan_folder and not dirs and not files:
-                            empty_dirs.append(root)
                 except (OSError, PermissionError) as e:
                     print(f"⚠️ 扫描文件夹失败: {e}")
                     time.sleep(60)
@@ -566,14 +561,6 @@ def periodic_scan_cleanup():
                         continue
                     except Exception as e:
                         print(f"⚠️ 删除扫描文件 {fname} 失败: {e}")
-
-                # 删除过期后留下的空的时间文件夹
-                for d in empty_dirs:
-                    try:
-                        if not os.listdir(d):
-                            os.rmdir(d)
-                    except OSError:
-                        pass
                 
                 if deleted_count > 0:
                     print(f"扫描文件清理: 删除了 {deleted_count} 个过期文件（30分钟以上）")
@@ -1437,12 +1424,11 @@ def _scan_success_message(paths, note=''):
 
 
 def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT, scan_path=None,
-                      duplex=None, dpi=None, owner_ip=None):
+                      duplex=None, dpi=None):
     """扫描功能 - 全程静默扫描，不打开任何窗口或文件夹。
 
     duplex: True=双面(默认)，False=单面
     dpi:    扫描/输出分辨率，决定 A4 输出像素尺寸，默认 SCAN_DPI
-    owner_ip: 发起扫描的客户端IP，用于建立其专属时间文件夹。
     """
     import subprocess
     import datetime
@@ -1460,14 +1446,9 @@ def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT,
         
         if scan_path is None:
             # 创建扫描文件专用目录 - 统一使用PathManager管理
-            # 每次扫描建立独立的时间文件夹（按客户端IP隔离）
-            if owner_ip is None:
-                try:
-                    owner_ip = get_client_ip()
-                except Exception:
-                    owner_ip = 'unknown'
-            scan_path = make_scan_session_dir(owner_ip)
-            print(f"扫描输出目录: {scan_path}")
+            scan_path = path_manager.get_scan_dir()
+            if not os.path.exists(scan_path):
+                os.makedirs(scan_path)
         
         # 获取开始时扫描目录中的文件
         try:
@@ -2824,9 +2805,8 @@ def api_trigger_scan():
         DEVICE_STATUS['scan_client'] = client_ip
         
         try:
-            # 执行扫描（传入客户端IP，建立其专属时间文件夹）
-            ok, message = start_scan_silent(scanner_id, scanner_name, scan_format,
-                                            duplex=duplex, owner_ip=client_ip)
+            # 执行扫描
+            ok, message = start_scan_silent(scanner_id, scanner_name, scan_format, duplex=duplex)
             
             # 计算扫描耗时
             scan_time = int(time.time() - DEVICE_STATUS['scan_start_time'])
@@ -2990,6 +2970,8 @@ HTML = '''
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>内网打印及扫描服务</title>
+    <!-- 内联favicon，避免浏览器请求 /favicon.ico 产生404 -->
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%230d6efd'/%3E%3Cpath d='M18 20h28v10H18zm0 14h28v10H18z' fill='white'/%3E%3C/svg%3E">
     <!-- 使用本地 Bootstrap CSS -->
     <link href="/static/bootstrap.min.css" rel="stylesheet">
     <style>
@@ -3730,7 +3712,7 @@ HTML = '''
                             <li><strong>支持格式:</strong> 默认JPEG并自动压缩至约2MB以内；PNG为无损格式，文件较大</li>
                             <li><strong>自动设置:</strong> 默认150 DPI彩色扫描，双面ADF自动采集正反面</li>
                             <li><strong>自动处理:</strong> 自动识别页面方向转正、矫正倾斜、裁剪灰底并校正为A4比例</li>
-                            <li><strong>自动保存:</strong> 每次扫描生成独立时间文件夹，文件保存在【扫描文件】区域，仅显示本人扫描的文件，支持预览、下载、打印、按文件夹批量下载</li>
+                            <li><strong>自动保存:</strong> 扫描完成的文件会保存在【扫描文件】区域，支持预览、下载、打印、批量下载和删除</li>
                             <li><strong>自动删除:</strong> 扫描文件超过30分钟会自动删除，避免占用磁盘空间</li>
                             <li><strong>兼容性:</strong> 兼容大多数品牌的扫描仪，如Canon、HP、Epson等</li>
                         </ul>
@@ -4225,8 +4207,6 @@ function restoreHelpSections() {
             const savedState = localStorage.getItem('helpSectionState:' + sectionKey);
             if (savedState === 'collapsed') {
                 isExpanded = false;
-            } else if (savedState === 'expanded' && sectionKey !== 'scan-help') {
-                isExpanded = true;
             }
         } catch (e) {
             // 忽略localStorage错误，使用上面的默认值
@@ -4957,114 +4937,93 @@ function refreshScannedFiles() {
         });
 }
 
-// 显示扫描文件列表（按时间文件夹分组，每组独立批量下载）
+// 显示扫描文件列表
 function displayScannedFiles(files) {
     const filesList = document.getElementById('scannedFilesList');
-
+    
     if (!files || files.length === 0) {
-        filesList.innerHTML =
+        filesList.innerHTML = 
             `<div class="text-center text-muted py-4">
                 <i class="bi bi-folder2-open" style="font-size: 2em;"></i>
                 <p class="mt-2">暂无扫描文件</p>
-                <small>扫描完成的文件会显示在这里，仅显示您自己扫描的文件</small>
+                <small>扫描完成的文件会显示在这里</small>
             </div>`;
         return;
     }
-
-    // 按 folder 分组
-    const groups = {};
-    files.forEach(f => {
-        const key = f.folder || '';
-        if (!groups[key]) groups[key] = [];
-        groups[key].push(f);
-    });
-    const keys = Object.keys(groups);
-
-    let html = `<div class="mb-3 text-muted">共 ${files.length} 个扫描文件，分 ${keys.length} 个批次</div>`;
-
-    keys.forEach(folder => {
-        const items = groups[folder];
-        const folderLabel = folder ? folder.split('/').pop() : '早期文件（根目录）';
-        const groupId = 'grp_' + folder.replace(/[^0-9A-Za-z_]/g, '_');
+    
+    let html = `
+        <div class="mb-3 d-flex justify-content-between align-items-center flex-wrap">
+            <span class="text-muted">共 ${files.length} 个扫描文件</span>
+            <div class="btn-group btn-group-sm">
+                <button type="button" class="btn btn-outline-secondary" onclick="toggleAllScannedFiles()">全选/取消</button>
+                <button type="button" class="btn btn-success" onclick="batchDownloadScannedFiles()">批量下载 (ZIP)</button>
+            </div>
+        </div>
+        <div class="table-responsive">
+            <table class="table table-hover">
+                <thead class="table-light">
+                    <tr>
+                        <th>选择</th>
+                        <th>文件名</th>
+                        <th>类型</th>
+                        <th>大小</th>
+                        <th>创建时间</th>
+                        <th>操作</th>
+                    </tr>
+                </thead>
+                <tbody>
+    `;
+    
+    files.forEach(file => {
+        const typeIcon = getFileTypeIcon(file.type, file.extension);
+        const canPreview = file.type === 'image';
+        
         html += `
-            <div class="card mb-3">
-                <div class="card-header d-flex justify-content-between align-items-center flex-wrap">
-                    <span><i class="bi bi-folder2-open"></i> <strong>${folderLabel}</strong>
-                        <span class="badge bg-secondary ms-2">${items.length} 个文件</span></span>
+            <tr>
+                <td>
+                    <input type="checkbox" class="scan-file-checkbox" value="${file.filename}" aria-label="选择 ${file.filename}">
+                </td>
+                <td>
+                    ${typeIcon} 
+                    ${canPreview ? 
+                        `<a href="#" onclick="previewScannedFile('${file.filename}')" class="text-decoration-none">${file.filename}</a>` :
+                        file.filename
+                    }
+                </td>
+                <td>
+                    <span class="badge bg-secondary">${file.extension.toUpperCase()}</span>
+                </td>
+                <td class="text-muted">${file.size_str}</td>
+                <td class="text-muted">${file.created}</td>
+                <td>
                     <div class="btn-group btn-group-sm">
-                        <button type="button" class="btn btn-outline-secondary" onclick="toggleGroupFiles('${groupId}')">全选/取消</button>
-                        <button type="button" class="btn btn-success" onclick="downloadFolderZip('${escapeAttr(folder)}')">
-                            ⬇ 下载本批全部 (ZIP)
+                        ${canPreview ? 
+                            `<button class="btn btn-outline-info" onclick="previewScannedFile('${file.filename}')" title="预览">
+                                预览
+                            </button>` : ''
+                        }
+                        <button class="btn btn-outline-success" onclick="downloadScannedFile('${file.filename}')" title="下载">
+                            下载
+                        </button>
+                        <button class="btn btn-outline-primary" onclick="printScannedFile('${file.filename}')" title="打印">
+                            打印
+                        </button>
+                        <button class="btn btn-outline-danger" onclick="deleteScannedFile('${file.filename}')" title="删除">
+                            删除
                         </button>
                     </div>
-                </div>
-                <div class="table-responsive">
-                    <table class="table table-hover mb-0">
-                        <thead class="table-light">
-                            <tr>
-                                <th>选择</th><th>文件名</th><th>类型</th><th>大小</th><th>创建时间</th><th>操作</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-        `;
-        items.forEach(file => {
-            const typeIcon = getFileTypeIcon(file.type, file.extension);
-            const canPreview = file.type === 'image';
-            const f = escapeJs(folder);
-            const fn = escapeJs(file.filename);
-            html += `
-                <tr>
-                    <td><input type="checkbox" class="scan-file-checkbox ${groupId}" data-folder="${escapeAttr(folder)}" value="${escapeAttr(file.filename)}" aria-label="选择 ${escapeAttr(file.filename)}"></td>
-                    <td>${typeIcon} ${canPreview ?
-                        `<a href="#" onclick="previewScannedFile('${fn}','${f}')" class="text-decoration-none">${file.filename}</a>` :
-                        file.filename}</td>
-                    <td><span class="badge bg-secondary">${file.extension.toUpperCase()}</span></td>
-                    <td class="text-muted">${file.size_str}</td>
-                    <td class="text-muted">${file.created}</td>
-                    <td>
-                        <div class="btn-group btn-group-sm">
-                            ${canPreview ? `<button class="btn btn-outline-info" onclick="previewScannedFile('${fn}','${f}')">预览</button>` : ''}
-                            <button class="btn btn-outline-success" onclick="downloadScannedFile('${fn}','${f}')">下载</button>
-                            <button class="btn btn-outline-primary" onclick="printScannedFile('${fn}','${f}')">打印</button>
-                            <button class="btn btn-outline-danger" onclick="deleteScannedFile('${fn}','${f}')">删除</button>
-                        </div>
-                    </td>
-                </tr>
-            `;
-        });
-        html += `
-                        </tbody>
-                    </table>
-                </div>
-            </div>
+                </td>
+            </tr>
         `;
     });
-
-    // 全局批量下载：下载所有勾选（可跨组）
+    
     html += `
-        <div class="mb-3 d-flex justify-content-between align-items-center">
-            <span class="text-muted small">勾选后可跨批次打包下载</span>
-            <button type="button" class="btn btn-success" onclick="batchDownloadScannedFiles()">批量下载选中 (ZIP)</button>
+                </tbody>
+            </table>
         </div>
     `;
-
+    
     filesList.innerHTML = html;
-}
-
-// 转义辅助：HTML属性 / JS字符串
-function escapeAttr(s) {
-    return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-}
-function escapeJs(s) {
-    return String(s == null ? '' : s).replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/\n/g,'\\n');
-}
-
-// 全选/取消某个文件夹分组
-function toggleGroupFiles(groupId) {
-    const boxes = document.querySelectorAll('.' + groupId);
-    if (!boxes.length) return;
-    const allChecked = Array.from(boxes).every(b => b.checked);
-    boxes.forEach(b => { b.checked = !allChecked; });
 }
 
 // 获取文件类型图标
@@ -5080,8 +5039,7 @@ function getFileTypeIcon(type, extension) {
 }
 
 // 预览扫描文件
-function previewScannedFile(filename, folder) {
-    const folderQuery = folder ? ('?folder=' + encodeURIComponent(folder)) : '';
+function previewScannedFile(filename) {
     const modal = document.createElement('div');
     modal.className = 'modal fade';
     modal.innerHTML = `
@@ -5092,17 +5050,17 @@ function previewScannedFile(filename, folder) {
                     <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                 </div>
                 <div class="modal-body text-center">
-                    <img src="/api/scanned_files/${encodeURIComponent(filename)}/preview${folderQuery}"
-                         class="img-fluid"
+                    <img src="/api/scanned_files/${filename}/preview" 
+                         class="img-fluid" 
                          style="max-height: 70vh;" 
                          onerror="this.src='data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMjAwIiBoZWlnaHQ9IjIwMCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48cmVjdCB3aWR0aD0iMTAwJSIgaGVpZ2h0PSIxMDAlIiBmaWxsPSIjZGRkIi8+PHRleHQgeD0iNTAlIiB5PSI1MCUiIGZvbnQtc2l6ZT0iMTIiIHRleHQtYW5jaG9yPSJtaWRkbGUiIGR5PSIuM2VtIj7ml6Dms5XpooTop4g8L3RleHQ+PC9zdmc+'; this.alt='预览失败';"
                          alt="扫描文件预览">
                 </div>
                 <div class="modal-footer">
-                    <button type="button" class="btn btn-success" onclick="downloadScannedFile('${escapeJs(filename)}','${escapeJs(folder||'')}')">
+                    <button type="button" class="btn btn-success" onclick="downloadScannedFile('${filename}')">
                          下载
                     </button>
-                    <button type="button" class="btn btn-primary" onclick="printScannedFile('${escapeJs(filename)}','${escapeJs(folder||'')}')">
+                    <button type="button" class="btn btn-primary" onclick="printScannedFile('${filename}')">
                         ️ 打印
                     </button>
                     <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">关闭</button>
@@ -5122,10 +5080,9 @@ function previewScannedFile(filename, folder) {
 }
 
 // 下载扫描文件
-function downloadScannedFile(filename, folder) {
-    const folderQuery = folder ? ('?folder=' + encodeURIComponent(folder)) : '';
+function downloadScannedFile(filename) {
     const link = document.createElement('a');
-    link.href = `/api/scanned_files/${encodeURIComponent(filename)}${folderQuery}`;
+    link.href = `/api/scanned_files/${filename}`;
     link.download = filename;
     document.body.appendChild(link);
     link.click();
@@ -5142,49 +5099,10 @@ function toggleAllScannedFiles() {
     boxes.forEach(b => { b.checked = !allChecked; });
 }
 
-// 下载某个时间文件夹的全部文件（独立批量下载）
-function downloadFolderZip(folder) {
-    const payload = { files: [], folder: folder };
-
-    fetch('/api/scanned_files/batch/download', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-    })
-    .then(response => {
-        if (!response.ok) {
-            return response.json().then(d => { throw new Error(d.error || '下载失败'); });
-        }
-        const count = response.headers.get('X-Files-Count') || '?';
-        const disposition = response.headers.get('Content-Disposition') || '';
-        let filename = `扫描文件_${Date.now()}.zip`;
-        const m = disposition.match(/filename\*?=(?:UTF-8'' )?([^;]+)/i);
-        if (m) {
-            try { filename = decodeURIComponent(m[1].replace(/^"|"$/g, '')); } catch(e) {}
-        }
-        return response.blob().then(blob => ({ blob, filename, count }));
-    })
-    .then(({ blob, filename, count }) => {
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = filename;
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-        setTimeout(() => URL.revokeObjectURL(url), 5000);
-        showAlert('success', ` 本批下载完成，共 ${count} 个文件`);
-    })
-    .catch(error => {
-        console.error('批量下载失败:', error);
-        showAlert('danger', ` 批量下载失败: ${error.message || error}`);
-    });
-}
-
-// 批量下载选中文件（未选中任何文件时打包当前用户全部）
+// 批量下载选中文件（未选中任何文件时打包全部）
 function batchDownloadScannedFiles() {
     const selected = Array.from(document.querySelectorAll('.scan-file-checkbox:checked'))
-        .map(b => ({ filename: b.value, folder: b.getAttribute('data-folder') || '' }));
+        .map(b => b.value);
     const payload = selected.length ? { files: selected } : { files: [] };
 
     fetch('/api/scanned_files/batch/download', {
@@ -5223,8 +5141,7 @@ function batchDownloadScannedFiles() {
 }
 
 // 打印扫描文件
-function printScannedFile(filename, folder) {
-    const folderQuery = folder ? ('?folder=' + encodeURIComponent(folder)) : '';
+function printScannedFile(filename) {
     const printerSelect = document.getElementById('printerSelect');
     const copiesInput = document.getElementById('copiesInput');
     
@@ -5237,7 +5154,7 @@ function printScannedFile(filename, folder) {
     const copies = copiesInput ? parseInt(copiesInput.value) || 1 : 1;
     
     if (confirm(`确定要打印扫描文件 "${filename}" 吗？\\n\\n打印机: ${printer}\\n份数: ${copies}`)) {
-        fetch(`/api/scanned_files/${encodeURIComponent(filename)}/print${folderQuery}`, {
+        fetch(`/api/scanned_files/${filename}/print`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json'
@@ -5263,10 +5180,9 @@ function printScannedFile(filename, folder) {
 }
 
 // 删除扫描文件
-function deleteScannedFile(filename, folder) {
-    const folderQuery = folder ? ('?folder=' + encodeURIComponent(folder)) : '';
+function deleteScannedFile(filename) {
     if (confirm(`确定要删除扫描文件 "${filename}" 吗？\\n\\n删除后无法恢复！`)) {
-        fetch(`/api/scanned_files/${encodeURIComponent(filename)}/delete${folderQuery}`, {
+        fetch(`/api/scanned_files/${filename}/delete`, {
             method: 'DELETE'
         })
         .then(response => response.json())
@@ -5512,167 +5428,57 @@ def log_scan(scanner_name, scan_format, client_info, message):
     except Exception as e:
         print(f"记录扫描日志失败: {e}")
 
-def get_client_ip():
-    """获取当前请求的客户端IP（支持内网穿透的代理转发）。"""
-    try:
-        forwarded = request.headers.get('X-Forwarded-For', '')
-        if forwarded:
-            return forwarded.split(',')[0].strip()
-        return request.remote_addr or 'unknown'
-    except Exception:
-        return 'unknown'
-
-
-def safe_ip_dirname(ip):
-    """把客户端IP转成安全的目录名（IPv4/IPv6的点与冒号替换为下划线）。"""
-    if not ip:
-        ip = 'unknown'
-    cleaned = re.sub(r'[^0-9A-Za-z_-]', '_', str(ip))
-    return cleaned or 'unknown'
-
-
-def get_user_scan_root(client_ip=None):
-    """获取某个客户端专属的扫描根目录：scanned_files/<安全IP>/。"""
-    if client_ip is None:
-        client_ip = get_client_ip()
-    root = path_manager.get_scan_dir()
-    return os.path.join(root, safe_ip_dirname(client_ip))
-
-
-def make_scan_session_dir(client_ip=None):
-    """为一次扫描创建独立的时间文件夹，返回其绝对路径。
-
-    结构：scanned_files/<安全IP>/<YYYYMMDD_HHMMSS_mmm>/
-    """
-    if client_ip is None:
-        client_ip = get_client_ip()
-    stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:-3]
-    session_dir = os.path.join(get_user_scan_root(client_ip), stamp)
-    os.makedirs(session_dir, exist_ok=True)
-    return session_dir
-
-
-def _folder_abs_path(folder, client_ip=None):
-    """把前端传来的 folder（<安全IP>/<时间> 或仅 <时间>）安全解析为绝对路径。
-
-    仅允许访问当前客户端IP目录下的文件夹，防止跨用户访问。
-    返回绝对路径；非法时返回 None。
-    """
-    if client_ip is None:
-        client_ip = get_client_ip()
-    if not folder or not isinstance(folder, str):
-        return None
-    # 规范化分隔符，禁止穿越
-    if '..' in folder or folder.startswith('/') or '\\' in folder:
-        return None
-    user_root = get_user_scan_root(client_ip)
-    # folder 形如 "192_168_1_100/20261212_172135_123" 或 "20261212_172135_123"
-    parts = [p for p in folder.replace('\\', '/').split('/') if p]
-    if len(parts) == 2:
-        if parts[0] != safe_ip_dirname(client_ip):
-            return None
-        target = os.path.join(path_manager.get_scan_dir(), parts[0], parts[1])
-    elif len(parts) == 1:
-        target = os.path.join(user_root, parts[0])
-    else:
-        return None
-    # 必须仍在当前用户根目录之下
-    try:
-        common = os.path.commonpath([os.path.abspath(target), os.path.abspath(user_root)])
-        if os.path.normcase(common) != os.path.normcase(os.path.abspath(user_root)):
-            return None
-    except Exception:
-        return None
-    return target
-
-
-def _get_user_file_path(filename, folder=None, client_ip=None):
-    """解析当前用户对某个文件的绝对路径，含合法性+IP归属校验。
-
-    返回 (abs_path, base_dir) 或 (None, None)。
-    """
-    if client_ip is None:
-        client_ip = get_client_ip()
-    if not filename or not isinstance(filename, str):
-        return None, None
-    if '/' in filename or '\\' in filename or '..' in filename or filename.startswith('.'):
-        return None, None
-    if folder:
-        base = _folder_abs_path(folder, client_ip)
-        if not base:
-            return None, None
-    else:
-        base = get_user_scan_root(client_ip)
-        if not os.path.isdir(base):
-            # 兼容老文件：根目录直接文件
-            base = path_manager.get_scan_dir()
-    path = os.path.join(base, filename)
-    if not os.path.isfile(path):
-        return None, None
-    return path, base
-
-
-def get_scanned_files(client_ip=None):
-    """获取当前客户端自己的扫描文件列表（按IP隔离，含文件夹分组信息）。
-
-    结构：scanned_files/<安全IP>/<时间文件夹>/<文件>，只遍历当前IP目录。
-    同时兼容扫描根目录下直接存放的老文件（folder=''）。
-    """
+def get_scanned_files():
+    """获取扫描文件列表"""
     files = []
-    if client_ip is None:
-        client_ip = get_client_ip()
     try:
+        # 确保扫描目录存在
         scan_folder = path_manager.get_scan_dir()
         if not os.path.exists(scan_folder):
             os.makedirs(scan_folder)
             return files
-
-        ip_key = safe_ip_dirname(client_ip)
-        user_root = os.path.join(scan_folder, ip_key)
-
-        # 收集待扫描的目录：(绝对路径, folder标识)。folder='' 表示兼容根目录老文件
-        scan_targets = []
-        if os.path.isdir(user_root):
-            for dname in os.listdir(user_root):
-                dpath = os.path.join(user_root, dname)
-                if os.path.isdir(dpath) and not dname.startswith('.'):
-                    scan_targets.append((dpath, '%s/%s' % (ip_key, dname)))
-        # 兼容根目录直接文件
-        scan_targets.append((scan_folder, ''))
-
-        for dir_path, folder_id in scan_targets:
-            for filename in os.listdir(dir_path):
-                filepath = os.path.join(dir_path, filename)
-                if not os.path.isfile(filepath) or filename.startswith('.'):
-                    continue
+        
+        # 获取所有扫描文件
+        for filename in os.listdir(scan_folder):
+            filepath = os.path.join(scan_folder, filename)
+            if os.path.isfile(filepath) and not filename.startswith('.'):
                 try:
+                    # 获取文件信息
                     stat_result = os.stat(filepath)
                     file_size = stat_result.st_size
                     created_time = datetime.fromtimestamp(stat_result.st_ctime)
+                    
+                    # 获取文件扩展名
                     file_ext = os.path.splitext(filename)[1].lower()
+                    
+                    # 确定文件类型
                     if file_ext in ['.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif']:
                         file_type = 'image'
                     elif file_ext == '.pdf':
                         file_type = 'pdf'
                     else:
                         file_type = 'other'
+                    
                     files.append({
                         'filename': filename,
                         'filepath': filepath,
-                        'folder': folder_id,
                         'size': file_size,
                         'size_str': format_file_size(file_size),
                         'created': created_time.strftime('%Y-%m-%d %H:%M:%S'),
                         'type': file_type,
                         'extension': file_ext
                     })
+                    
                 except Exception as e:
                     print(f"读取扫描文件 {filename} 信息失败: {e}")
                     continue
-
+        
+        # 按创建时间倒序排列
         files.sort(key=lambda x: x['created'], reverse=True)
+        
     except Exception as e:
         print(f"获取扫描文件列表失败: {e}")
+    
     return files
 
 def format_file_size(size_bytes):
@@ -8705,9 +8511,8 @@ def scan_document():
         DEVICE_STATUS['scan_client'] = client_info
         
         try:
-            # 执行扫描（传入客户端IP，建立其专属时间文件夹）
-            success, message = start_scan_silent(scanner_id, scanner_name, scan_format,
-                                                duplex=duplex, owner_ip=get_client_ip())
+            # 执行扫描
+            success, message = start_scan_silent(scanner_id, scanner_name, scan_format, duplex=duplex)
         finally:
             # 无论成功失败都要重置扫描状态
             DEVICE_STATUS['is_scanning'] = False
@@ -8764,9 +8569,7 @@ def get_scanned_files_api():
 def batch_download_scanned_files():
     """批量下载扫描文件，打包为 ZIP。
 
-    POST JSON: {"files": ["a.png", "b.jpg"], "folder": "<安全IP>/<时间>"}
-    或 {"folder": "<安全IP>/<时间>", "files": []} 表示打包该文件夹全部。
-    不传 folder 时兼容打包当前用户根目录老文件。
+    POST JSON: {"files": ["a.png", "b.jpg"]}  或  {"files": []} 表示全部
     也兼容表单字段 files[]（多个）或 files（逗号分隔）。
     """
     if request.method == 'OPTIONS':
@@ -8777,40 +8580,24 @@ def batch_download_scanned_files():
         return resp
 
     try:
-        client_ip = get_client_ip()
-        folder = None
+        scan_folder = path_manager.get_scan_dir()
+        if not os.path.exists(scan_folder):
+            return jsonify({'success': False, 'error': '扫描目录不存在'}), 404
+
         requested = []
         if request.is_json:
             data = request.get_json(silent=True) or {}
             requested = data.get('files') or []
-            folder = data.get('folder') or None
         if not requested:
             requested = request.form.getlist('files[]') or request.form.getlist('files')
-        if not folder:
-            folder = request.form.get('folder') or None
         if not requested and request.form.get('files'):
             requested = [s.strip() for s in request.form.get('files').split(',') if s.strip()]
 
         if isinstance(requested, str):
             requested = [requested]
 
-        # 解析目标文件夹（仅当前IP目录）
-        if folder:
-            scan_folder = _folder_abs_path(folder, client_ip)
-            if not scan_folder or not os.path.isdir(scan_folder):
-                return jsonify({'success': False, 'error': '文件夹不存在或无权访问'}), 403
-        else:
-            scan_folder = get_user_scan_root(client_ip)
-            # 兼容：若用户根目录不存在但根目录有直接文件，用根目录
-            if not os.path.isdir(scan_folder):
-                scan_folder = path_manager.get_scan_dir()
-
-        if not os.path.exists(scan_folder):
-            return jsonify({'success': False, 'error': '扫描目录不存在'}), 404
-
-        is_obj_list = bool(requested and isinstance(requested[0], dict))
-        if requested and not is_obj_list:
-            # 校验文件名合法性，防目录穿越（字符串数组）
+        if requested:
+            # 校验文件名合法性，防目录穿越
             safe_names = []
             for name in requested:
                 if not isinstance(name, str) or not name or '/' in name or '\\' in name or '..' in name:
@@ -8819,44 +8606,20 @@ def batch_download_scanned_files():
                     safe_names.append(name)
             if not safe_names:
                 return jsonify({'success': False, 'error': '没有可下载的有效文件'}), 400
-        elif requested and is_obj_list:
-            safe_names = []  # 对象数组走下面的 entries 分支
         else:
-            # 未指定文件 -> 打包该文件夹全部
+            # 未指定文件 -> 打包全部
             safe_names = [f for f in os.listdir(scan_folder)
                           if os.path.isfile(os.path.join(scan_folder, f)) and not f.startswith('.')]
             if not safe_names:
                 return jsonify({'success': False, 'error': '暂无扫描文件'}), 404
 
-        # 构建待打包条目 [(绝对路径, zip内名称)]。
-        # 若 requested 是 [{filename,folder}] 对象数组，则支持跨文件夹打包。
-        entries = []
-        if requested and isinstance(requested[0], dict):
-            for item in requested:
-                name = item.get('filename')
-                sub_folder = item.get('folder') or folder or None
-                if not isinstance(name, str) or not name or '/' in name or '\\' in name or '..' in name:
-                    continue
-                base = _folder_abs_path(sub_folder, client_ip) if sub_folder else scan_folder
-                if not base or not os.path.isfile(os.path.join(base, name)):
-                    continue
-                arc = name
-                if sub_folder:
-                    arc = '%s/%s' % (sub_folder.split('/')[-1], name)
-                entries.append((os.path.join(base, name), arc))
-            if not entries:
-                return jsonify({'success': False, 'error': '没有可下载的有效文件'}), 400
-        else:
-            for name in safe_names:
-                entries.append((os.path.join(scan_folder, name), name))
-
         memory_file = io.BytesIO()
         added = []
         with zipfile.ZipFile(memory_file, 'w', zipfile.ZIP_DEFLATED) as zf:
-            for abs_path, arc in entries:
+            for name in safe_names:
                 try:
-                    zf.write(abs_path, arcname=arc)
-                    added.append(arc)
+                    zf.write(os.path.join(scan_folder, name), arcname=name)
+                    added.append(name)
                 except (OSError, FileNotFoundError):
                     # 文件可能在 30 分钟自动清理中被删除，跳过
                     continue
@@ -8865,8 +8628,7 @@ def batch_download_scanned_files():
         if not added:
             return jsonify({'success': False, 'error': '文件在打包前已被清理'}), 410
 
-        label = folder.split('/')[-1].replace('/', '_') if folder else ('跨批次' if requested and isinstance(requested[0], dict) else '全部')
-        zip_name = '扫描文件_%s_%s.zip' % (label, datetime.now().strftime('%Y%m%d_%H%M%S'))
+        zip_name = '扫描文件_%s.zip' % datetime.now().strftime('%Y%m%d_%H%M%S')
         resp = send_file(memory_file, mimetype='application/zip',
                          as_attachment=True, download_name=zip_name)
         resp.headers['Access-Control-Allow-Origin'] = '*'
@@ -8878,42 +8640,67 @@ def batch_download_scanned_files():
 
 @app.route('/api/scanned_files/<filename>')
 def download_scanned_file(filename):
-    """下载扫描文件（按IP隔离，folder 查询参数定位时间文件夹）"""
+    """下载扫描文件"""
     try:
-        folder = request.args.get('folder') or None
-        file_path, base_dir = _get_user_file_path(filename, folder)
-        if base_dir is None:
-            return jsonify({'error': '文件不存在或无权访问'}), 404
+        scan_folder = path_manager.get_scan_dir()
+        
+        # 安全检查：确保文件名不包含路径分隔符
+        if '/' in filename or '\\' in filename or '..' in filename:
+            return jsonify({'error': '非法文件名'}), 400
+        
+        # 检查文件是否存在
+        file_path = os.path.join(scan_folder, filename)
+        if not os.path.exists(file_path):
+            return jsonify({'error': '文件不存在'}), 404
+        
         file_ext = os.path.splitext(filename)[1].lower()
         if file_ext == '.pdf':
-            return send_from_directory(base_dir, filename, as_attachment=True, mimetype='application/pdf')
-        return send_from_directory(base_dir, filename, as_attachment=True)
+            return send_from_directory(scan_folder, filename, as_attachment=True, mimetype='application/pdf')
+        else:
+            return send_from_directory(scan_folder, filename, as_attachment=True)
+        
     except Exception as e:
         return jsonify({'error': f'下载文件失败: {str(e)}'}), 500
 
 @app.route('/api/scanned_files/<filename>/preview')
 def preview_scanned_file(filename):
-    """预览扫描文件（仅限图片，按IP隔离）"""
+    """预览扫描文件（仅限图片）"""
     try:
-        folder = request.args.get('folder') or None
-        file_path, base_dir = _get_user_file_path(filename, folder)
-        if base_dir is None:
-            return jsonify({'error': '文件不存在或无权访问'}), 404
+        scan_folder = path_manager.get_scan_dir()
+        
+        # 安全检查
+        if '/' in filename or '\\' in filename or '..' in filename:
+            return jsonify({'error': '非法文件名'}), 400
+        
+        # 检查文件是否存在
+        file_path = os.path.join(scan_folder, filename)
+        if not os.path.exists(file_path):
+            return jsonify({'error': '文件不存在'}), 404
+        
+        # 检查是否是图片文件
         file_ext = os.path.splitext(filename)[1].lower()
         if file_ext not in ['.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif']:
             return jsonify({'error': '该文件类型不支持预览'}), 400
-        return send_from_directory(base_dir, filename)
+        
+        return send_from_directory(scan_folder, filename)
+        
     except Exception as e:
         return jsonify({'error': f'预览文件失败: {str(e)}'}), 500
 
 @app.route('/api/scanned_files/<filename>/print', methods=['POST'])
 def print_scanned_file(filename):
-    """打印扫描文件（按IP隔离）"""
+    """打印扫描文件"""
     try:
-        folder = request.args.get('folder') or (request.json.get('folder') if request.is_json else None) or None
-        file_path, base_dir = _get_user_file_path(filename, folder)
-        if base_dir is None:
-            return jsonify({'success': False, 'error': '文件不存在或无权访问'})
+        scan_folder = path_manager.get_scan_dir()
+        
+        # 安全检查
+        if '/' in filename or '\\' in filename or '..' in filename:
+            return jsonify({'success': False, 'error': '非法文件名'})
+        
+        # 检查文件是否存在
+        file_path = os.path.join(scan_folder, filename)
+        if not os.path.exists(file_path):
+            return jsonify({'success': False, 'error': '文件不存在'})
         
         # 获取打印机参数
         printer_name = request.json.get('printer', get_default_printer())
@@ -8957,12 +8744,18 @@ def print_scanned_file(filename):
 
 @app.route('/api/scanned_files/<filename>/delete', methods=['DELETE'])
 def delete_scanned_file(filename):
-    """删除扫描文件（按IP隔离）"""
+    """删除扫描文件"""
     try:
-        folder = request.args.get('folder') or None
-        file_path, base_dir = _get_user_file_path(filename, folder)
-        if base_dir is None:
-            return jsonify({'success': False, 'error': '文件不存在或无权访问'})
+        scan_folder = path_manager.get_scan_dir()
+        
+        # 安全检查
+        if '/' in filename or '\\' in filename or '..' in filename:
+            return jsonify({'success': False, 'error': '非法文件名'})
+        
+        # 检查文件是否存在
+        file_path = os.path.join(scan_folder, filename)
+        if not os.path.exists(file_path):
+            return jsonify({'success': False, 'error': '文件不存在'})
         
         # 删除文件
         os.remove(file_path)
@@ -8998,19 +8791,20 @@ def clear_all_scanned_files():
         return resp
     
     try:
-        # 只清空当前客户端自己的扫描文件（含其所有时间文件夹）
-        user_root = get_user_scan_root(get_client_ip())
-        if not os.path.exists(user_root):
+        scan_folder = path_manager.get_scan_dir()
+        
+        if not os.path.exists(scan_folder):
             return jsonify({
                 'status': 'success',
                 'deleted_count': 0,
                 'message': '扫描文件夹不存在'
             })
         
+        # 获取所有扫描文件
         deleted_count = 0
-        for root, dirs, files in os.walk(user_root):
-            for filename in files:
-                file_path = os.path.join(root, filename)
+        for filename in os.listdir(scan_folder):
+            file_path = os.path.join(scan_folder, filename)
+            if os.path.isfile(file_path):
                 try:
                     os.remove(file_path)
                     deleted_count += 1
