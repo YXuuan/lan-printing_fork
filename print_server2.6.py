@@ -1,10 +1,9 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-#作者：忆痕
-#仓库地址：https://github.com/a937750307/lan-printing
- 
+#仓库地址：https://github.com/YXuuan/lan-printing_fork
+
 import os
-from flask import Flask, request, render_template_string, send_from_directory, redirect, url_for, flash, jsonify
+from flask import Flask, request, render_template_string, send_from_directory, send_file, redirect, url_for, flash, jsonify
 # 打印相关
 import win32print
 import win32api
@@ -28,6 +27,8 @@ import winreg
 import json
 import math
 import io
+import hashlib
+import zipfile
 #编码相关
 import ctypes
 import locale
@@ -37,6 +38,31 @@ import chardet
 import platform
 import wmi
 import werkzeug
+
+# 扫描图像后处理（空白页剔除 / 灰底裁剪 / A4 校正）
+# 便携版 Python 从 bat 启动时，sys.path[0] 有时不含脚本目录，
+# 导致同目录的 scan_image_utils.py 无法导入。这里显式注入脚本目录。
+try:
+    _script_dir = os.path.dirname(os.path.abspath(__file__))
+    if _script_dir and _script_dir not in sys.path:
+        sys.path.insert(0, _script_dir)
+except Exception:
+    pass
+try:
+    import scan_image_utils
+except ImportError as _scan_utils_import_error:
+    scan_image_utils = None
+    print(f"[WARN] 扫描图像后处理模块加载失败: {_scan_utils_import_error}")
+
+# 扫描默认参数：DPI 决定 A4 输出像素尺寸；双面为默认扫描方式
+# 默认DPI=150：真机双面探测(duplex_probe_result.log)证实 M3260 在 150dpi 下
+# FEEDER|DUPLEX 能稳定出正反两页（配置B/G均2页）；200dpi 未通过双面验证。
+# 后处理 _fit_to_a4 仍会按 A4 比例输出，150dpi 采集不影响 A4 版面。
+SCAN_DPI = 150
+SCAN_DUPLEX_DEFAULT = True
+SCAN_FORMAT_DEFAULT = 'JPEG'
+SCAN_JPEG_MAX_BYTES = 2 * 1024 * 1024  # 单页JPEG输出上限约2MB
+SCAN_DUPLEX_MAX_PAGES = 50             # ADF双面连续扫描页数上限，防止异常循环
 
 # Windows DeviceCapabilities 常量
 DC_DUPLEX = 7
@@ -673,6 +699,9 @@ def get_available_scanners():
             def try_wia():
                 try:
                     import win32com.client
+                    import ctypes
+                    # 子线程使用 COM 前必须初始化，否则报"尚未调用 CoInitialize"
+                    ctypes.windll.ole32.CoInitialize(None)
                     dm = win32com.client.Dispatch('WIA.DeviceManager')
                     for i in range(1, min(dm.DeviceInfos.Count + 1, 10)):  # 最多检查10个设备
                         try:
@@ -690,6 +719,12 @@ def get_available_scanners():
                             pass
                 except Exception as e:
                     print(f"WIA枚举失败: {e}")
+                finally:
+                    try:
+                        import ctypes
+                        ctypes.windll.ole32.CoUninitialize()
+                    except Exception:
+                        pass
             
             # 用线程执行WIA，设置超时防止卡死
             thread = threading.Thread(target=try_wia, daemon=True)
@@ -707,7 +742,8 @@ def get_available_scanners():
                 import subprocess
                 # WMIC 是所有Windows都有的，不需要PowerShell
                 cmd = 'wmic logicaldisk get name'
-                result = subprocess.run([cmd], shell=True, capture_output=True, text=True, 
+                result = subprocess.run([cmd], shell=True, capture_output=True, text=True,
+                                      encoding='gbk', errors='replace',
                                       timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
                 
                 # 简单的WMIC查询不一定能找到扫描仪，但至少验证cmd可用
@@ -945,16 +981,468 @@ def force_release_wia_device():
         print("WIA设备释放失败")
         return False
 
-def start_scan_silent(scanner_id, scanner_name, scan_format='PNG', scan_path=None):
-    """扫描功能 - 全程静默扫描，不打开任何窗口或文件夹"""
+def _parse_duplex(value):
+    """将前端传入的单双面参数解析为布尔值，默认双面。
+
+    接受: 'double'/'duplex'/'true'/'1'/'双面' -> True
+          'single'/'false'/'0'/'单面'        -> False
+    """
+    if value is None:
+        return SCAN_DUPLEX_DEFAULT
+    if isinstance(value, bool):
+        return value
+    v = str(value).strip().lower()
+    if v in ('single', 'false', '0', 'no', '单面', 'off'):
+        return False
+    if v in ('double', 'duplex', 'true', '1', 'yes', '双面', 'on', '2'):
+        return True
+    return SCAN_DUPLEX_DEFAULT
+
+
+def _inline_compress_scan(filepath, max_bytes=None):
+    """scan_image_utils 缺失时的兜底：把 JPEG 压到目标大小以内。
+
+    避免后处理模块未随增量包一起部署时输出十几 MB 的扫描件。
+    返回说明文本；失败时返回空串。
+    """
+    if max_bytes is None:
+        max_bytes = SCAN_JPEG_MAX_BYTES
+    if not filepath or not os.path.exists(filepath):
+        return ''
+    if os.path.splitext(filepath)[1].lower() not in ('.jpg', '.jpeg'):
+        return ''
+    try:
+        with Image.open(filepath) as im:
+            img = im.convert('RGB')
+        original = os.path.getsize(filepath)
+        quality = 90
+        buf = io.BytesIO()
+        while quality >= 50:
+            buf.seek(0)
+            buf.truncate()
+            img.save(buf, format='JPEG', quality=quality, optimize=True)
+            if buf.tell() <= max_bytes:
+                break
+            quality -= 5
+        if buf.tell() > max_bytes:
+            scale = 0.85
+            while scale >= 0.4:
+                small = img.resize(
+                    (int(img.width * scale), int(img.height * scale)),
+                    Image.LANCZOS)
+                buf = io.BytesIO()
+                small.save(buf, format='JPEG', quality=75, optimize=True)
+                if buf.tell() <= max_bytes:
+                    break
+                scale -= 0.1
+        with open(filepath, 'wb') as fh:
+            fh.write(buf.getvalue())
+        return '已压缩JPEG(%dKB→%dKB)' % (
+            original // 1024, os.path.getsize(filepath) // 1024)
+    except Exception as exc:
+        print(f"[WARN] 内联压缩失败: {exc}")
+        return ''
+
+
+def _postprocess_scanned_file(filepath, scan_path=None):
+    """对单张扫描结果执行：剔除空白页 + 裁剪灰底 + A4 校正。
+
+    返回 (是否保留, 说明文本)。空白页会被删除。
+    """
+    if filepath and os.path.exists(filepath) and scan_image_utils is None:
+        note = _inline_compress_scan(filepath)
+        return True, note
+    if scan_image_utils is None or not filepath or not os.path.exists(filepath):
+        return True, ''
+    try:
+        res = scan_image_utils.process_scan_image(
+            filepath, dpi=SCAN_DPI,
+            compress_jpeg=True,
+            jpeg_max_bytes=SCAN_JPEG_MAX_BYTES)
+        if res.get('blank') and res.get('success') is False:
+            # 空白页且未写出：删除原文件
+            try:
+                os.remove(filepath)
+            except OSError:
+                pass
+            return False, res.get('message', '空白页已剔除')
+        if not res.get('success'):
+            print(f"[WARN] 扫描后处理未成功: {res.get('message')}")
+            return True, ''
+        return True, res.get('message', '')
+    except Exception as e:
+        print(f"[WARN] 扫描后处理异常: {e}")
+        return True, ''
+
+
+# WIA 文档处理属性常量（见 wiadef.h / WIA_IPS_DOCUMENT_HANDLING_SELECT）
+_WIA_DOCUMENT_HANDLING_SELECT = 3088
+_WIA_DPS_PAGES = 3096  # WIA_DPS_PAGES：一次扫描作业采集的页数；0=连续到无纸
+_WIA_FEEDER = 0x01
+_WIA_FLATBED = 0x02
+_WIA_DUPLEX = 0x04
+_WIA_FRONT_FIRST = 0x08
+_WIA_BACK_FIRST = 0x10
+_WIA_FRONT_ONLY = 0x20
+_WIA_BACK_ONLY = 0x40
+
+
+def _get_wia_property(target, property_id=None, name_keywords=None):
+    """从 WIA 设备/扫描项中查找属性。
+
+    重要：当调用方给出 property_id 时，必须严格按 PropertyID 匹配，绝不能用
+    名称关键词抢先命中别的属性。M3260 同时存在 3086/3087/3088 三个名字都含
+    "Document Handling" 的属性，旧实现先按名称匹配会返回 3086，导致把双面
+    设置写到错误属性上（3088 始终不变），这正是双面失效的深层原因之一。
+    """
+    if target is None:
+        return None
+    keywords = tuple(k.lower() for k in (name_keywords or ()))
+    try:
+        props = list(target.Properties)
+    except Exception:
+        return None
+
+    # 第一轮：严格按 PropertyID 精确匹配（给出 ID 时只认 ID）
+    if property_id is not None:
+        for prop in props:
+            try:
+                if getattr(prop, 'PropertyID', None) == property_id:
+                    return prop
+            except Exception:
+                continue
+        return None
+
+    # 第二轮：仅在未给出 ID 时按名称关键词匹配
+    for prop in props:
+        try:
+            name = str(getattr(prop, 'Name', '') or '').lower()
+            if keywords and any(k in name for k in keywords):
+                return prop
+        except Exception:
+            continue
+    return None
+
+
+def _get_wia_item_name(item):
+    """读取扫描项名称，辅助识别 ADF/Feeder 项。"""
+    prop = _get_wia_property(item, property_id=4098, name_keywords=('item name',))
+    if prop is None:
+        return ''
+    try:
+        return str(prop.Value or '')
+    except Exception:
+        return ''
+
+
+def _select_wia_scan_item(device, duplex=True):
+    """优先选择 ADF/Feeder 扫描项；返回 (item, 是否为送纸器项)。
+
+    双面扫描必须走 ADF。多数多功能一体机同时暴露平板项与送纸器项，
+    Items(1) 往往是平板，直接 Transfer 只会得到单面。
+
+    注意（WinMage M3260 实测）：部分一体机只有 1 个名为 "Scan" 的扫描项，
+    文档处理属性 3088/3096 全挂在 Device(Root) 上而非扫描项上。
+    此时不能因扫描项缺少 3088 就判定为平板，否则双面会被错误降级。
+    """
+    # 先探测设备级文档处理能力：有 FEEDER 即可视为支持 ADF
+    device_feeder_capable = False
+    try:
+        cap_prop = _get_wia_property(
+            device, property_id=3086,
+            name_keywords=('document handling capabilities',))
+        if cap_prop is not None:
+            device_feeder_capable = bool(int(cap_prop.Value) & _WIA_FEEDER)
+    except Exception:
+        pass
+    try:
+        sel_prop = _get_wia_property(
+            device, property_id=_WIA_DOCUMENT_HANDLING_SELECT,
+            name_keywords=('document handling',))
+        if sel_prop is not None:
+            device_feeder_capable = True
+    except Exception:
+        pass
+
+    try:
+        items = device.Items
+        count = int(items.Count)
+    except Exception:
+        try:
+            return device.Items(1), device_feeder_capable
+        except Exception:
+            return None, False
+
+    candidates = []
+    feeder_keywords = ('feeder', 'adf', '送纸', '进纸', '自动进稿')
+    flatbed_keywords = ('flatbed', 'platen', '平板')
+
+    for index in range(1, count + 1):
+        try:
+            item = items(index)
+        except Exception:
+            continue
+
+        has_handling = _get_wia_property(
+            item,
+            property_id=_WIA_DOCUMENT_HANDLING_SELECT,
+            name_keywords=('document handling', 'documenthandling'),
+        ) is not None
+        item_name = _get_wia_item_name(item)
+        lower_name = item_name.lower()
+        has_feeder_kw = any(k in lower_name for k in feeder_keywords)
+        is_feeder = has_feeder_kw or has_handling or (
+            device_feeder_capable and not any(k in lower_name for k in flatbed_keywords))
+        is_flatbed = any(k in lower_name for k in flatbed_keywords)
+
+        score = 0
+        if has_handling:
+            score += 20
+        if has_feeder_kw:
+            score += 15
+        # 设备级具备 ADF 能力，且扫描项未明确标注平板 → 视作送纸器项
+        if device_feeder_capable and not is_flatbed:
+            score += 18
+        if is_flatbed:
+            score -= 10
+        if duplex and is_feeder:
+            score += 5
+        candidates.append((score, index, item, is_feeder, item_name))
+
+    if not candidates:
+        try:
+            return device.Items(1), device_feeder_capable
+        except Exception:
+            return None, False
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    _, _, item, is_feeder, item_name = candidates[0]
+    print(f"WIA扫描项: {item_name or '未命名'}，送纸器={is_feeder}，"
+          f"设备支持ADF={device_feeder_capable}")
+    return item, is_feeder
+
+
+def _configure_wia_duplex(device, item, duplex):
+    """在 WIA 设备/扫描项上配置单双面（针对 WinMage M3260 实测修正）。
+
+    诊断日志关键事实（scan_wia_diag.log）：
+      - M3260 硬件能力 3086 = FEEDER|DUPLEX，支持硬件双面 ADF；
+      - 文档处理属性 3088 / 页数属性 3096 只挂在 Device(Root)，扫描项上没有；
+      - 原实现把 3088 写成 FEEDER|DUPLEX|FRONT_FIRST(1|4|8=13)，
+        其中 FRONT_FIRST(0x08) 不被该驱动接受，导致写入失败；
+      - 且驱动 Pages(3096) 默认为 1，一次只扫 1 页，第二页直接报"送纸机无纸"。
+
+    正确做法：
+      - 3088 双面只写 FEEDER|DUPLEX(=5)，不写 FRONT_FIRST；
+      - 3096 双面设为 0（连续到送纸器无纸），驱动不接受 0 时回退为 2；
+      - 单面 3088 写 FEEDER(=1)，3096 写 1。
+    """
+    configured = []
+    if duplex is None:
+        duplex = SCAN_DUPLEX_DEFAULT
+
+    # 设备级属性优先（M3260 的真实位置）；扫描项作为兼容兜底
+    targets = []
+    if device is not None:
+        targets.append(('device', device))
+    if item is not None:
+        targets.append(('item', item))
+
+    for label, target in targets:
+        prop = _get_wia_property(
+            target,
+            property_id=_WIA_DOCUMENT_HANDLING_SELECT,
+            name_keywords=('document handling', 'documenthandling'),
+        )
+        if prop is None:
+            continue
+
+        try:
+            current = int(prop.Value)
+        except Exception:
+            current = 0
+
+        # 双面只置 FEEDER|DUPLEX=5；FRONT_FIRST 会触发该驱动拒绝写入
+        value = (_WIA_FEEDER | _WIA_DUPLEX) if duplex else _WIA_FEEDER
+        write_ok = False
+        try:
+            prop.Value = value
+            write_ok = True
+        except Exception as exc:
+            # 某些驱动只对特定组合开放写入；逐一尝试更保守的组合
+            for fallback in ([_WIA_FEEDER | _WIA_DUPLEX, _WIA_DUPLEX, _WIA_FEEDER]
+                             if duplex else [_WIA_FEEDER, _WIA_FLATBED]):
+                if fallback == value:
+                    continue
+                try:
+                    prop.Value = fallback
+                    value = fallback
+                    write_ok = True
+                    break
+                except Exception:
+                    continue
+            if not write_ok:
+                print(f"WIA {label} 文档处理属性写入失败: {exc}")
+
+        try:
+            current_now = int(prop.Value)
+        except Exception:
+            current_now = None
+        if write_ok:
+            configured.append(label)
+            print(f"WIA {label} 文档处理设置: {current} -> {current_now} "
+                  f"({'双面' if duplex else '单面'})")
+        elif duplex and current_now is not None and (current_now & _WIA_DUPLEX):
+            configured.append(label + '(驱动已配双面)')
+            print(f"WIA {label} 属性只读，但驱动当前值={current_now} 已启用双面")
+        else:
+            print(f"WIA {label} 双面设置未生效，当前值={current_now}，"
+                  f"仍尝试连续Transfer采集正反面")
+
+        # 重要（M3260 实测）：不要改动 Pages(3096)！
+        # 该驱动 Pages 默认=1，写 0 或 2 都能"成功"写入，但随后 Transfer 必抛
+        # E_INVALIDARG(0x80070057 参数错误)，一张图都出不来（见 scan_debug-2/3.log）。
+        # 双面靠 3088=DUPLEX 标志 + 连续 Transfer 实现，Pages 保持驱动默认即可。
+        # 单面模式同样不动 Pages，避免触发同类参数错误。
+        pages_prop = _get_wia_property(target, property_id=_WIA_DPS_PAGES)
+        if pages_prop is not None:
+            try:
+                pages_now = int(pages_prop.Value)
+            except Exception:
+                pages_now = None
+            print(f"WIA {label} Pages(3096)保持驱动默认: {pages_now}（不改写，避免参数错误）")
+    return configured
+
+
+def _image_fingerprint(filepath):
+    """计算图像内容指纹，用于识别平板重复扫描的同一页。"""
+    try:
+        with Image.open(filepath) as im:
+            gray = im.convert('L')
+            gray.thumbnail((64, 64))
+            return hashlib.md5(gray.tobytes()).hexdigest()
+    except Exception:
+        return None
+
+
+def _transfer_wia_images(item, duplex, feeder_selected, scan_path,
+                         scan_format, dpi, timestamp):
+    """执行一次或多次 WIA Transfer，返回保存后的文件路径列表。
+
+    双面扫描不依赖驱动是否暴露送纸器属性：部分一体机（如 HP M3260）在
+    Windows 扫描配置文件中已设定双面，但 WIA 属性为只读，程序无法改写。
+    因此选择双面时一律连续 Transfer，靠内容指纹去重处理平板重复扫描。
+    """
+    if item is None:
+        return []
+
+    ext = (scan_format or SCAN_FORMAT_DEFAULT).lower()
+    if ext == 'jpeg':
+        ext = 'jpg'
+
+    # 双面强制多页采集；单面仍只取一页
+    multi_page = bool(duplex)
+    max_pages = SCAN_DUPLEX_MAX_PAGES if multi_page else 1
+    saved_paths = []
+    last_fingerprint = None
+
+    for page_index in range(1, max_pages + 1):
+        try:
+            image = item.Transfer()
+        except Exception as exc:
+            if not saved_paths:
+                raise
+            print(f"WIA传输结束，第{page_index}页无更多页面: {exc}")
+            break
+        if image is None:
+            if not saved_paths:
+                raise RuntimeError('WIA Transfer 未返回图像')
+            break
+
+        if multi_page:
+            filename = f"scan_{timestamp}_{page_index:03d}.{ext}"
+        else:
+            filename = f"scan_{timestamp}.{ext}"
+        filepath = os.path.join(scan_path, filename)
+        image.SaveFile(filepath)
+
+        fingerprint = _image_fingerprint(filepath)
+        # 指纹去重仅用于平板：平板第二次 Transfer 会返回同一张图。
+        # ADF(送纸器)双面时正反面内容可能相同（如两张相同的纸），
+        # 不能据此丢弃，否则双面会被误删成单面。ADF 靠驱动"无纸"异常结束。
+        if not feeder_selected and fingerprint is not None and fingerprint == last_fingerprint:
+            print(f"WIA第{page_index}页与上一页内容相同，判定平板重复扫描，已丢弃")
+            try:
+                os.remove(filepath)
+            except OSError:
+                pass
+            try:
+                image = None
+            except Exception:
+                pass
+            break
+        last_fingerprint = fingerprint
+
+        saved_paths.append(filepath)
+        print(f"WIA采集完成: {filename}")
+        try:
+            image = None
+        except Exception:
+            pass
+
+        if not multi_page:
+            break
+
+    return saved_paths
+
+
+def _postprocess_scanned_files(filepaths, scan_path=None):
+    """批量执行扫描后处理，返回 (保留文件列表, 说明文本)。"""
+    kept, notes = [], []
+    for path in filepaths or []:
+        keep, note = _postprocess_scanned_file(path, scan_path)
+        if keep:
+            kept.append(path)
+        if note:
+            notes.append(note)
+    return kept, '；'.join(n for n in notes if n)
+
+
+def _scan_success_message(paths, note=''):
+    """统一扫描成功提示，兼容单页与多页。"""
+    paths = list(paths or [])
+    if not paths:
+        return '扫描成功，但未生成文件'
+    names = [os.path.basename(p) for p in paths]
+    if len(names) == 1:
+        message = f"扫描成功！文件已保存到: {names[0]}"
+    else:
+        message = f"扫描成功！共保存{len(names)}个文件: {', '.join(names)}"
+    if note:
+        message += f"；{note}"
+    return message
+
+
+def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT, scan_path=None,
+                      duplex=None, dpi=None):
+    """扫描功能 - 全程静默扫描，不打开任何窗口或文件夹。
+
+    duplex: True=双面(默认)，False=单面
+    dpi:    扫描/输出分辨率，决定 A4 输出像素尺寸，默认 SCAN_DPI
+    """
     import subprocess
     import datetime
     import time
     import threading
     import winreg
+
+    if duplex is None:
+        duplex = SCAN_DUPLEX_DEFAULT
+    if dpi is None:
+        dpi = SCAN_DPI
     
     try:
-        print(f"启动扫描: {scanner_name} ({scanner_id})")
+        print(f"启动扫描: {scanner_name} ({scanner_id}), 双面={duplex}, DPI={dpi}")
         
         if scan_path is None:
             # 创建扫描文件专用目录 - 统一使用PathManager管理
@@ -1035,32 +1523,101 @@ def start_scan_silent(scanner_id, scanner_name, scan_format='PNG', scan_path=Non
                             device_info = devices(1)
                             device = device_info.Connect()
                             
-                            # 设置扫描参数
-                            item = device.Items(1)
+                            # 选择扫描项：双面必须走ADF/Feeder，不能固定用Items(1)
+                            item, feeder_selected = _select_wia_scan_item(device, duplex)
+                            if item is None:
+                                raise RuntimeError('未找到可扫描的WIA项目')
                             scanner_item = item
-                            
+
                             # 配置扫描设置（颜色、分辨率等）
+                            # 注意：M3260 的分辨率属性是 LIST 类型(SubType=2)，
+                            # 若驱动不支持 200 而强写，会触发 E_INVALIDARG(0x80070057)
+                            # "参数错误"导致后续 Transfer 全部失败。因此仅在写入成功时
+                            # 才采用目标 dpi，失败则保留驱动默认值并打印提示。
+                            def _try_set_prop(target_prop, wanted, label):
+                                try:
+                                    original = target_prop.Value
+                                except Exception:
+                                    original = None
+                                try:
+                                    target_prop.Value = wanted
+                                    actual = target_prop.Value
+                                    if int(actual) != int(wanted):
+                                        print(f"WIA {label}: 目标{wanted}不被接受，"
+                                              f"实际={actual}（使用驱动值）")
+                                    else:
+                                        print(f"WIA {label}: {original} -> {actual}")
+                                except Exception as exc:
+                                    print(f"WIA {label}写入{wanted}失败({exc})，"
+                                          f"保留驱动值={original}")
+
                             for prop in scanner_item.Properties:
-                                if prop.Name == 'Horizontal Resolution':
-                                    prop.Value = 200  # 200dpi
-                                elif prop.Name == 'Vertical Resolution':
-                                    prop.Value = 200
+                                if prop.Name in ('Horizontal Resolution',
+                                                 'Vertical Resolution'):
+                                    _try_set_prop(prop, dpi, prop.Name)
                                 elif prop.Name == 'Color Mode':
-                                    prop.Value = 1  # 彩色
-                            
-                            # 执行扫描
-                            image = scanner_item.Transfer()
-                            
-                            # 保存扫描结果
-                            timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-                            filename = f"scan_{timestamp}.{scan_format.lower() if scan_format else 'bmp'}"
-                            filepath = os.path.join(scan_path, filename)
-                            
-                            # 保存图像
-                            image.SaveFile(filepath)
-                            
-                            print(f"WIA静默扫描完成: {filename}")
-                            result_path = filepath
+                                    try:
+                                        prop.Value = 1  # 彩色
+                                    except Exception:
+                                        pass
+
+                            # 配置单/双面：WIA_IPS_DOCUMENT_HANDLING_SELECT(3088)
+                            configured = _configure_wia_duplex(device, item, duplex)
+                            if duplex and not configured:
+                                print('[INFO] 驱动双面属性不可写，已按连续Transfer方式采集正反面；'
+                                      '如需驱动级双面，请在扫描仪配置文件中设为双面')
+
+                            # 执行扫描；双面ADF时连续Transfer正反面
+                            timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+                            try:
+                                result_path = _transfer_wia_images(
+                                    scanner_item, duplex, feeder_selected,
+                                    scan_path, scan_format, dpi, timestamp)
+                            except Exception as _transfer_exc:
+                                # 部分驱动（如 M3260）不接受 Pages=2，Transfer 会抛
+                                # E_INVALIDARG(0x80070057)。降级：把 Pages 设回 1，
+                                # 保留 3088=DUPLEX 标志后重试，至少保证能出图。
+                                # win32com 的 com_error：args = (hr_disp, '发生意外。',
+                                #   (scode, source, desc, helpfile, helpid, hr_real), None)
+                                # 真实错误码在 args[2][5]，args[0] 只是 DISP_E_EXCEPTION。
+                                def _extract_hr(exc):
+                                    codes = []
+                                    try:
+                                        codes.append(exc.args[0])
+                                    except Exception:
+                                        pass
+                                    try:
+                                        inner = exc.args[2]
+                                        if isinstance(inner, (tuple, list)):
+                                            codes.extend([v for v in inner if isinstance(v, int)])
+                                    except Exception:
+                                        pass
+                                    return codes
+
+                                _codes = _extract_hr(_transfer_exc)
+                                _is_param_error = (-2147024809 in _codes or
+                                                   0x80070057 in _codes)
+                                if duplex and _is_param_error:
+                                    print(f"WIA双面Transfer参数错误(码={_codes})，"
+                                          f"自动降级：关闭双面标志、恢复单页后重试...")
+                                    # 降级：把 3088 改回仅 FEEDER（关闭 DUPLEX），
+                                    # 避免驱动双面模式与 Pages 组合触发参数错误。
+                                    _sp = _get_wia_property(
+                                        device, property_id=_WIA_DOCUMENT_HANDLING_SELECT)
+                                    if _sp is not None:
+                                        try:
+                                            _sp.Value = _WIA_FEEDER
+                                            print("WIA device 3088降级为仅FEEDER(关闭双面)")
+                                        except Exception as _e:
+                                            print(f"WIA 3088降级写入失败: {_e}")
+                                    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+                                    result_path = _transfer_wia_images(
+                                        scanner_item, False, feeder_selected,
+                                        scan_path, scan_format, dpi, timestamp)
+                                else:
+                                    raise
+
+                            print(f"WIA静默扫描完成: 共{len(result_path)}页")
                             
                             # 立即释放COM对象，不与其他用户冲突
                             try:
@@ -1106,22 +1663,29 @@ def start_scan_silent(scanner_id, scanner_name, scan_format='PNG', scan_path=Non
                             ctypes.windll.ole32.CoUninitialize()
                         except:
                             pass
-                        
+
+                    # 未找到WIA设备时显式返回，避免隐式返回None导致外层解包崩溃
+                    return False, None
+
                 except Exception as e:
                     print(f"WIA扫描失败: {e}")
                     return False, None
             
             # 尝试WIA静默扫描
-            success, filepath = silent_wia_scan()
-            if success and filepath:
-                file_size = os.path.getsize(filepath)
-                filename = os.path.basename(filepath)
-                print(f"扫描完成: {filename} ({file_size} 字节)")
+            success, result = silent_wia_scan()
+            if success and result:
+                paths = result if isinstance(result, (list, tuple)) else [result]
+                kept_paths, note = _postprocess_scanned_files(paths, scan_path)
+                if not kept_paths:
+                    return True, '空白页，已自动剔除'
+                for kept_path in kept_paths:
+                    print(f"扫描完成: {os.path.basename(kept_path)} "
+                          f"({os.path.getsize(kept_path)} 字节)")
                 print("设备已释放")
                 import sys
                 sys.stdout.flush()
                 restore_auto_open_folder()
-                return True, f"扫描成功！文件已保存到: {filename}"
+                return True, _scan_success_message(kept_paths, note)
             
             # 如果WIA扫描失败，检查是否是设备被锁定导致的
             print("WIA直接扫描未成功，尝试强制释放设备...")
@@ -1131,34 +1695,48 @@ def start_scan_silent(scanner_id, scanner_name, scan_format='PNG', scan_path=Non
             
             # 再次尝试WIA静默扫描
             print("重新尝试WIA扫描...")
-            success, filepath = silent_wia_scan()
-            if success and filepath:
-                file_size = os.path.getsize(filepath)
-                filename = os.path.basename(filepath)
-                print(f"扫描完成: {filename} ({file_size} 字节)")
+            success, result = silent_wia_scan()
+            if success and result:
+                paths = result if isinstance(result, (list, tuple)) else [result]
+                kept_paths, note = _postprocess_scanned_files(paths, scan_path)
+                if not kept_paths:
+                    return True, '空白页，已自动剔除'
+                for kept_path in kept_paths:
+                    print(f"扫描完成: {os.path.basename(kept_path)} "
+                          f"({os.path.getsize(kept_path)} 字节)")
                 print("释放后扫描成功")
                 import sys
                 sys.stdout.flush()
                 restore_auto_open_folder()
-                return True, f"扫描成功！文件已保存到: {filename}"
+                return True, _scan_success_message(kept_paths, note)
             
             # 方案3: 使用scanimage命令行工具进行静默扫描（如果已安装）或使用更简单的WIA方法
             print("使用静默扫描命令...")
             vbs_success = False
             
             try:
-                # 生成扫描文件名
-                timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-                scan_filename = f"scan_{timestamp}.jpg"
+                # 生成扫描文件名（双面兜底路径会生成 _F/_B 两个文件）
+                timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+                scan_prefix = f"scan_{timestamp}"
+                scan_filename = f"{scan_prefix}.jpg"
                 scan_filepath = os.path.join(scan_path, scan_filename)
+                scan_filepath_front = os.path.join(scan_path, f"{scan_prefix}_F.jpg")
+                scan_filepath_back = os.path.join(scan_path, f"{scan_prefix}_B.jpg")
                 
                 # 尝试方案A: 使用scanimage（SANE - 如果已安装）
                 try:
-                    result = subprocess.run(['scanimage', '--scan-mode', 'Color', '--resolution', '200', '-o', scan_filepath],
+                    scanimage_cmd = ['scanimage', '--scan-mode', 'Color', '--resolution', str(dpi)]
+                    if duplex:
+                        scanimage_cmd.append('--duplex')
+                    scanimage_cmd += ['-o', scan_filepath]
+                    result = subprocess.run(scanimage_cmd,
                                           capture_output=True,
                                           creationflags=subprocess.CREATE_NO_WINDOW,
                                           timeout=60)
                     if result.returncode == 0 and os.path.exists(scan_filepath):
+                        keep, note = _postprocess_scanned_file(scan_filepath, scan_path)
+                        if not keep:
+                            return True, '空白页，已自动剔除'
                         print(f"scanimage扫描成功: {scan_filename}")
                         restore_auto_open_folder()
                         return True, f"扫描成功！文件已保存到: {scan_filename}"
@@ -1166,12 +1744,20 @@ def start_scan_silent(scanner_id, scanner_name, scan_format='PNG', scan_path=Non
                     pass
                 
                 # 方案B: 使用Windows WIA COM自动化 - 改进版本（移除类型检查）
+                duplex_vbs_value = 1 if duplex else 0
                 vbs_script = f"""
 Dim objScanner, objDevice, objItem, objImage, objDeviceInfo, fso
-Dim deviceCount, i
+Dim deviceCount, i, objProp, objCandidate, hasHandling
+Dim scanIdx, maxTransfers, savePath, curValue, baseValue, newValue
 On Error Resume Next
 
 Set fso = CreateObject("Scripting.FileSystemObject")
+If fso.FileExists("{scan_filepath_front}") Then
+    fso.DeleteFile("{scan_filepath_front}")
+End If
+If fso.FileExists("{scan_filepath_back}") Then
+    fso.DeleteFile("{scan_filepath_back}")
+End If
 If fso.FileExists("{scan_filepath}") Then
     fso.DeleteFile("{scan_filepath}")
 End If
@@ -1213,36 +1799,103 @@ If objDevice Is Nothing Then
     WScript.Quit 3
 End If
 
-' 获取扫描项
+' 获取扫描项：优先选择带 Document Handling Select 的送纸器项
 Err.Clear
-Set objItem = objDevice.Items(1)
-If Err.Number <> 0 Then
+Set objItem = Nothing
+For i = 1 To objDevice.Items.Count
+    Err.Clear
+    Set objCandidate = objDevice.Items(i)
+    hasHandling = False
+    For Each objProp In objCandidate.Properties
+        If objProp.PropertyID = 3088 Then
+            hasHandling = True
+        End If
+    Next
+    If hasHandling Then
+        Set objItem = objCandidate
+        Exit For
+    End If
+    If objItem Is Nothing Then
+        Set objItem = objCandidate
+    End If
+Next
+If objItem Is Nothing Then
     WScript.Echo "Error 4: Cannot get device item: " & Err.Description
     WScript.Quit 4
 End If
 
-' 执行扫描并保存
+' 配置单双面：WIA_IPS_DOCUMENT_HANDLING_SELECT=3088, FEEDER=1, DUPLEX=4
+For Each objProp In objItem.Properties
+    If objProp.PropertyID = 3088 Then
+        curValue = CLng(objProp.Value)
+        baseValue = curValue And Not (1 Or 2 Or 4 Or 8 Or 16 Or 32 Or 64)
+        If {duplex_vbs_value} = 1 Then
+            newValue = baseValue Or 1 Or 4 Or 8
+        Else
+            newValue = baseValue Or 1 Or 32
+        End If
+        objProp.Value = newValue
+        WScript.Echo "DocumentHandlingSelect: " & curValue & " -> " & newValue
+    End If
+Next
+For Each objProp In objDevice.Properties
+    If objProp.PropertyID = 3088 Then
+        curValue = CLng(objProp.Value)
+        baseValue = curValue And Not (1 Or 2 Or 4 Or 8 Or 16 Or 32 Or 64)
+        If {duplex_vbs_value} = 1 Then
+            newValue = baseValue Or 1 Or 4 Or 8
+        Else
+            newValue = baseValue Or 1 Or 32
+        End If
+        objProp.Value = newValue
+        WScript.Echo "Device DocumentHandlingSelect: " & curValue & " -> " & newValue
+    End If
+Next
 Err.Clear
-Set objImage = objItem.Transfer()
-If Err.Number <> 0 Then
-    WScript.Echo "Error 5: Scan transfer failed: " & Err.Description
-    WScript.Quit 5
-End If
 
-Err.Clear
-objImage.SaveFile "{scan_filepath}"
-If Err.Number <> 0 Then
-    WScript.Echo "Error 6: Cannot save file: " & Err.Description
-    Set objImage = Nothing
-    Set objItem = Nothing
-    Set objDevice = Nothing
-    Set objDeviceInfo = Nothing
-    Set objScanner = Nothing
-    Set fso = Nothing
-    WScript.Quit 6
-Else
-    WScript.Echo "Scan success: {scan_filepath}"
+' 执行扫描并保存：双面ADF连续Transfer正面和背面
+maxTransfers = 1
+If {duplex_vbs_value} = 1 Then
+    maxTransfers = 2
 End If
+For scanIdx = 1 To maxTransfers
+    Err.Clear
+    Set objImage = objItem.Transfer()
+    If Err.Number <> 0 Then
+        If scanIdx = 1 Then
+            WScript.Echo "Error 5: Scan transfer failed: " & Err.Description
+            WScript.Quit 5
+        Else
+            WScript.Echo "Back side transfer ended: " & Err.Description
+            Exit For
+        End If
+    End If
+
+    If maxTransfers = 1 Then
+        savePath = "{scan_filepath}"
+    ElseIf scanIdx = 1 Then
+        savePath = "{scan_filepath_front}"
+    Else
+        savePath = "{scan_filepath_back}"
+    End If
+
+    Err.Clear
+    objImage.SaveFile savePath
+    If Err.Number <> 0 Then
+        WScript.Echo "Error 6: Cannot save file " & savePath & ": " & Err.Description
+        Set objImage = Nothing
+        Set objItem = Nothing
+        Set objDevice = Nothing
+        Set objDeviceInfo = Nothing
+        Set objScanner = Nothing
+        Set fso = Nothing
+        WScript.Quit 6
+    Else
+        WScript.Echo "Scan success: " & savePath
+    End If
+    Set objImage = Nothing
+Next
+Err.Clear
 
 ' 立即清理COM对象引用，不与其他用户冲突
 Set objImage = Nothing
@@ -1298,13 +1951,21 @@ WScript.Quit 0
                 except:
                     pass
                 
-                # 检查扫描文件是否生成
+                # 检查扫描文件是否生成（双面兜底路径可能生成 _F/_B 两个文件）
                 time.sleep(1)
-                if os.path.exists(scan_filepath) and os.path.getsize(scan_filepath) > 0:
-                    file_size = os.path.getsize(scan_filepath)
-                    print(f"VBS扫描成功: {scan_filename} ({file_size} 字节)")
+                generated = [
+                    p for p in (scan_filepath_front, scan_filepath_back, scan_filepath)
+                    if os.path.exists(p) and os.path.getsize(p) > 0
+                ]
+                if generated:
+                    kept_paths, note = _postprocess_scanned_files(generated, scan_path)
+                    if not kept_paths:
+                        return True, '空白页，已自动剔除'
+                    for kept_path in kept_paths:
+                        print(f"VBS扫描成功: {os.path.basename(kept_path)} "
+                              f"({os.path.getsize(kept_path)} 字节)")
                     restore_auto_open_folder()
-                    return True, f"扫描成功！文件已保存到: {scan_filename}"
+                    return True, _scan_success_message(kept_paths, note)
                 else:
                     print("扫描未生成有效文件")
                     
@@ -2078,7 +2739,8 @@ def api_trigger_scan():
     {
         "scanner_id": "扫描仪ID（可选，默认为'default'）",
         "scanner_name": "扫描仪名称（用于显示）",
-        "format": "扫描格式，如PNG、JPG（可选，默认为PNG）"
+        "format": "扫描格式，如JPEG、PNG（可选，默认为JPEG并自动压缩至约2MB以内）",
+        "duplex": "double=双面(默认)，single=单面"
     }
     
     返回示例 (成功)：
@@ -2112,7 +2774,8 @@ def api_trigger_scan():
         data = request.get_json() or {}
         scanner_id = data.get('scanner_id', 'default')
         scanner_name = data.get('scanner_name', '通用扫描')
-        scan_format = data.get('format', 'PNG').upper()
+        scan_format = data.get('format', SCAN_FORMAT_DEFAULT).upper()
+        duplex = _parse_duplex(data.get('duplex', 'double'))
         
         # 获取客户端IP（支持内网穿透的代理转发）
         client_ip = request.headers.get('X-Forwarded-For', '').split(',')[0].strip() or request.remote_addr
@@ -2143,7 +2806,7 @@ def api_trigger_scan():
         
         try:
             # 执行扫描
-            ok, message = start_scan_silent(scanner_id, scanner_name, scan_format)
+            ok, message = start_scan_silent(scanner_id, scanner_name, scan_format, duplex=duplex)
             
             # 计算扫描耗时
             scan_time = int(time.time() - DEVICE_STATUS['scan_start_time'])
@@ -2688,18 +3351,15 @@ HTML = '''
 <body>
 <div class="container">
     <h1 class="mb-4 text-center">内网打印及扫描服务v2.6</br>
-    <span class="author-info"><a href="https://www.937788.xyz/" target="_blank" style="color: #6c757d; text-decoration: none;">（yckj666@52PJ，作者：忆痕）</a>
-    </p><a href="https://github.com/a937750307/lan-printing" target="_blank" style="color: #007bff; text-decoration: none;">【Github】</a>
-    <a href="https://zanzhu.937788.xyz" target="_blank" style="color: #28a745; text-decoration: none;">【赞助】</a>
-    <a href="https://print.937788.xyz" target="_blank" style="color: #dc3545; text-decoration: none;">【版本更新】</a></span></h1>
+    <span class="author-info"><a href="https://github.com/YXuuan/lan-printing_fork" target="_blank" style="color: #007bff; text-decoration: none;">【GitHub】</a></span></h1>
     
     <!-- 功能切换导航 -->
     <div class="text-center mb-4">
         <div class="btn-group" role="group" aria-label="功能切换">
-            <button type="button" class="btn btn-primary" id="printTabBtn" onclick="switchTab('print')">
+            <button type="button" class="btn btn-outline-primary" id="printTabBtn" onclick="switchTab('print')">
                 ️ 打印
             </button>
-            <button type="button" class="btn btn-outline-primary" id="scanTabBtn" onclick="switchTab('scan')">
+            <button type="button" class="btn btn-primary" id="scanTabBtn" onclick="switchTab('scan')">
                  扫描
             </button>
         </div>
@@ -2707,7 +3367,7 @@ HTML = '''
     </div>
 
     <!-- 打印管理内容 -->
-    <div class="tab-content" id="printTab">
+    <div class="tab-content" id="printTab" style="display: none;">
         <div class="main-content">
             <form method="post" enctype="multipart/form-data" class="row g-3 mb-4" id="printForm">
                 <input type="hidden" name="action" value="print">
@@ -2973,7 +3633,7 @@ HTML = '''
     </div>
 
     <!-- 扫描管理内容 -->
-    <div class="tab-content" id="scanTab" style="display: none;">
+    <div class="tab-content" id="scanTab">
         <div class="main-content">
             <!-- 扫描区域 -->
             <div class="card mb-4" style="border-left: 4px solid #17a2b8;">
@@ -2998,9 +3658,16 @@ HTML = '''
                         <div class="col-md-3">
                             <label class="form-label">扫描格式</label>
                             <select name="format" class="form-select" id="formatSelect" spellcheck="false">
-                                <option value="PNG" selected>PNG (推荐)</option>
-                                <option value="JPEG">JPEG</option>
+                                <option value="JPEG" selected>JPEG（默认，自动压缩）</option>
+                                <option value="PNG">PNG（无损，文件较大）</option>
 
+                            </select>
+                        </div>
+                        <div class="col-md-3">
+                            <label class="form-label">单双面</label>
+                            <select name="duplex" class="form-select" id="scanDuplexSelect" spellcheck="false">
+                                <option value="double" selected>双面扫描（默认）</option>
+                                <option value="single">单面扫描</option>
                             </select>
                         </div>
                         <div class="col-md-3">
@@ -3059,7 +3726,7 @@ HTML = '''
                         <ul class="mb-0 small">
                             <li><strong>静默扫描:</strong> 完全后台执行，无弹窗干扰，不会影响目标电脑的正常使用</li>
                             <li><strong>扫描仪检测:</strong> 自动检测WIA兼容的扫描仪和多功能一体机</li>
-                            <li><strong>支持格式:</strong> PNG、JPEG格式，建议使用PNG获得最佳质量</li>
+                            <li><strong>支持格式:</strong> 默认JPEG并自动压缩至约2MB以内；PNG为无损格式，文件较大</li>
                             <li><strong>自动设置:</strong> 尝试自动设置300 DPI分辨率和彩色扫描模式</li>
                             <li><strong>自动保存:</strong> 扫描完成的文件会保存在【扫描文件】区域，支持预览、下载、打印和删除</li>
                             <li><strong>自动删除:</strong> 扫描文件超过30分钟会自动删除，避免占用磁盘空间</li>
@@ -3503,19 +4170,17 @@ function switchTab(tabName) {
     }
 }
 
-// 页面加载时恢复上次选择的标签页
+// 页面加载时恢复上次选择的标签页；未选择过时默认进入扫描页
 function restoreLastTab() {
     try {
         const lastTab = localStorage.getItem('currentTab');
         if (lastTab && (lastTab === 'print' || lastTab === 'scan')) {
             switchTab(lastTab);
         } else {
-            // 默认显示打印标签页
-            switchTab('print');
+            switchTab('scan');
         }
     } catch (e) {
-        // 如果localStorage不可用，默认显示打印标签页
-        switchTab('print');
+        switchTab('scan');
     }
 }
 
@@ -3648,15 +4313,18 @@ function refreshScannerList() {
 function startScan() {
     const scannerSelect = document.getElementById('scannerSelect');
     const formatSelect = document.getElementById('formatSelect');
+    const duplexSelect = document.getElementById('scanDuplexSelect');
     const scanButton = document.getElementById('scanButton');
     
     if (!scannerSelect.value) {
         alert('请先选择一个扫描仪！');
         return;
     }
+
+    const duplexText = duplexSelect && duplexSelect.value === 'single' ? '单面' : '双面（默认）';
     
     // 弹出确认对话框
-    const confirmMessage = `️ 扫描确认\n\n请确认以下操作已完成：\n\n 扫描仪中已放入要扫描的文件\n 文件位置和方向正确\n 扫描仪盖子已盖好\n 当前没有打印任务在进行\n\n扫描仪: ${scannerSelect.options[scannerSelect.selectedIndex].text}\n格式: ${formatSelect.value}\n\n️ 扫描期间请勿使用打印功能\n\n确定开始扫描吗？`;
+    const confirmMessage = `️ 扫描确认\n\n请确认以下操作已完成：\n\n 扫描仪中已放入要扫描的文件\n 文件位置和方向正确\n 扫描仪盖子已盖好\n 当前没有打印任务在进行\n\n扫描仪: ${scannerSelect.options[scannerSelect.selectedIndex].text}\n格式: ${formatSelect.value}\n单双面: ${duplexText}\n\n 扫描结果将自动剔除空白页、裁剪灰底并校正为A4比例\n\n️ 扫描期间请勿使用打印功能\n\n确定开始扫描吗？`;
     
     if (confirm(confirmMessage)) {
         // 用户确认后开始扫描
@@ -3668,6 +4336,7 @@ function startScan() {
 function performScan() {
     const scannerSelect = document.getElementById('scannerSelect');
     const formatSelect = document.getElementById('formatSelect');
+    const duplexSelect = document.getElementById('scanDuplexSelect');
     const scanButton = document.getElementById('scanButton');
     
     // 显示扫描进度
@@ -3678,7 +4347,8 @@ function performScan() {
     const requestData = {
         scanner_id: scannerSelect.value,
         scanner_name: scannerSelect.options[scannerSelect.selectedIndex].text,
-        format: formatSelect.value
+        format: formatSelect.value,
+        duplex: duplexSelect ? duplexSelect.value : 'double'
     };
     
     // 发送扫描请求
@@ -4305,13 +4975,18 @@ function displayScannedFiles(files) {
     }
     
     let html = `
-        <div class="mb-3">
+        <div class="mb-3 d-flex justify-content-between align-items-center flex-wrap">
             <span class="text-muted">共 ${files.length} 个扫描文件</span>
+            <div class="btn-group btn-group-sm">
+                <button type="button" class="btn btn-outline-secondary" onclick="toggleAllScannedFiles()">全选/取消</button>
+                <button type="button" class="btn btn-success" onclick="batchDownloadScannedFiles()">批量下载 (ZIP)</button>
+            </div>
         </div>
         <div class="table-responsive">
             <table class="table table-hover">
                 <thead class="table-light">
                     <tr>
+                        <th>选择</th>
                         <th>文件名</th>
                         <th>类型</th>
                         <th>大小</th>
@@ -4328,6 +5003,9 @@ function displayScannedFiles(files) {
         
         html += `
             <tr>
+                <td>
+                    <input type="checkbox" class="scan-file-checkbox" value="${file.filename}" aria-label="选择 ${file.filename}">
+                </td>
                 <td>
                     ${typeIcon} 
                     ${canPreview ? 
@@ -4434,6 +5112,55 @@ function downloadScannedFile(filename) {
     document.body.removeChild(link);
     
     showAlert('info', ` 正在下载: ${filename}`);
+}
+
+// 全选 / 取消全选扫描文件
+function toggleAllScannedFiles() {
+    const boxes = document.querySelectorAll('.scan-file-checkbox');
+    if (!boxes.length) return;
+    const allChecked = Array.from(boxes).every(b => b.checked);
+    boxes.forEach(b => { b.checked = !allChecked; });
+}
+
+// 批量下载选中文件（未选中任何文件时打包全部）
+function batchDownloadScannedFiles() {
+    const selected = Array.from(document.querySelectorAll('.scan-file-checkbox:checked'))
+        .map(b => b.value);
+    const payload = selected.length ? { files: selected } : { files: [] };
+
+    fetch('/api/scanned_files/batch/download', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+    })
+    .then(response => {
+        if (!response.ok) {
+            return response.json().then(d => { throw new Error(d.error || '批量下载失败'); });
+        }
+        const count = response.headers.get('X-Files-Count') || '?';
+        const disposition = response.headers.get('Content-Disposition') || '';
+        let filename = `扫描文件_${Date.now()}.zip`;
+        const m = disposition.match(/filename\*?=(?:UTF-8'' )?([^;]+)/i);
+        if (m) {
+            try { filename = decodeURIComponent(m[1].replace(/^"|"$/g, '')); } catch(e) {}
+        }
+        return response.blob().then(blob => ({ blob, filename, count }));
+    })
+    .then(({ blob, filename, count }) => {
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+        showAlert('success', ` 批量下载完成，共 ${count} 个文件`);
+    })
+    .catch(error => {
+        console.error('批量下载失败:', error);
+        showAlert('danger', ` 批量下载失败: ${error.message || error}`);
+    });
 }
 
 // 打印扫描文件
@@ -7793,7 +8520,8 @@ def scan_document():
         # 获取表单参数
         scanner_id = request.form.get('scanner_id', 'default')
         scanner_name = request.form.get('scanner_name', '默认扫描仪')
-        scan_format = request.form.get('format', 'PNG').upper()
+        scan_format = request.form.get('format', SCAN_FORMAT_DEFAULT).upper()
+        duplex = _parse_duplex(request.form.get('duplex', 'double'))
         
         # 获取客户端信息用于日志
         client_info = get_client_info()
@@ -7807,7 +8535,7 @@ def scan_document():
         
         try:
             # 执行扫描
-            success, message = start_scan_silent(scanner_id, scanner_name, scan_format)
+            success, message = start_scan_silent(scanner_id, scanner_name, scan_format, duplex=duplex)
         finally:
             # 无论成功失败都要重置扫描状态
             DEVICE_STATUS['is_scanning'] = False
@@ -7859,6 +8587,79 @@ def get_scanned_files_api():
             'success': False,
             'error': f'获取扫描文件列表失败: {str(e)}'
         })
+
+@app.route('/api/scanned_files/batch/download', methods=['POST', 'OPTIONS'])
+def batch_download_scanned_files():
+    """批量下载扫描文件，打包为 ZIP。
+
+    POST JSON: {"files": ["a.png", "b.jpg"]}  或  {"files": []} 表示全部
+    也兼容表单字段 files[]（多个）或 files（逗号分隔）。
+    """
+    if request.method == 'OPTIONS':
+        resp = app.make_default_options_response()
+        resp.headers['Access-Control-Allow-Origin'] = '*'
+        resp.headers['Access-Control-Allow-Methods'] = 'POST, OPTIONS'
+        resp.headers['Access-Control-Allow-Headers'] = 'Content-Type'
+        return resp
+
+    try:
+        scan_folder = path_manager.get_scan_dir()
+        if not os.path.exists(scan_folder):
+            return jsonify({'success': False, 'error': '扫描目录不存在'}), 404
+
+        requested = []
+        if request.is_json:
+            data = request.get_json(silent=True) or {}
+            requested = data.get('files') or []
+        if not requested:
+            requested = request.form.getlist('files[]') or request.form.getlist('files')
+        if not requested and request.form.get('files'):
+            requested = [s.strip() for s in request.form.get('files').split(',') if s.strip()]
+
+        if isinstance(requested, str):
+            requested = [requested]
+
+        if requested:
+            # 校验文件名合法性，防目录穿越
+            safe_names = []
+            for name in requested:
+                if not isinstance(name, str) or not name or '/' in name or '\\' in name or '..' in name:
+                    continue
+                if os.path.isfile(os.path.join(scan_folder, name)):
+                    safe_names.append(name)
+            if not safe_names:
+                return jsonify({'success': False, 'error': '没有可下载的有效文件'}), 400
+        else:
+            # 未指定文件 -> 打包全部
+            safe_names = [f for f in os.listdir(scan_folder)
+                          if os.path.isfile(os.path.join(scan_folder, f)) and not f.startswith('.')]
+            if not safe_names:
+                return jsonify({'success': False, 'error': '暂无扫描文件'}), 404
+
+        memory_file = io.BytesIO()
+        added = []
+        with zipfile.ZipFile(memory_file, 'w', zipfile.ZIP_DEFLATED) as zf:
+            for name in safe_names:
+                try:
+                    zf.write(os.path.join(scan_folder, name), arcname=name)
+                    added.append(name)
+                except (OSError, FileNotFoundError):
+                    # 文件可能在 30 分钟自动清理中被删除，跳过
+                    continue
+        memory_file.seek(0)
+
+        if not added:
+            return jsonify({'success': False, 'error': '文件在打包前已被清理'}), 410
+
+        zip_name = '扫描文件_%s.zip' % datetime.now().strftime('%Y%m%d_%H%M%S')
+        resp = send_file(memory_file, mimetype='application/zip',
+                         as_attachment=True, download_name=zip_name)
+        resp.headers['Access-Control-Allow-Origin'] = '*'
+        resp.headers['X-Files-Count'] = str(len(added))
+        return resp
+
+    except Exception as e:
+        return jsonify({'success': False, 'error': f'批量下载失败: {str(e)}'}), 500
 
 @app.route('/api/scanned_files/<filename>')
 def download_scanned_file(filename):
@@ -9009,16 +9810,7 @@ def on_enable_dhcp(icon, item):
 def on_open_github(icon, item):
     """打开GitHub仓库页面"""
     import webbrowser
-    webbrowser.open("https://github.com/a937750307/lan-printing")
-
-def on_donate(icon, item):
-    """打开赞助页面"""
-    try:
-        import webbrowser
-        url = 'https://zanzhu.937788.xyz/'
-        webbrowser.open(url)
-    except Exception as e:
-        print(f"打开赞助页面失败: {e}")
+    webbrowser.open("https://github.com/YXuuan/lan-printing_fork")
 
 def on_view_config(icon, item):
     """查看当前配置"""
@@ -9265,14 +10057,6 @@ def on_open_qr_plugin(icon, item):
     except Exception as e:
         print(f"打开二维码插件链接失败: {e}")
 
-def on_open_upgrade(icon, item):
-    """打开版本升级页面"""
-    try:
-        import webbrowser
-        webbrowser.open('https://print.937788.xyz/')
-    except Exception as e:
-        print(f"打开页面失败: {e}")
-
 def build_menu(icon):
     autostart = get_autostart()
     ip = get_local_ip()
@@ -9319,9 +10103,7 @@ def build_menu(icon):
             pystray.MenuItem('状态：' + ('可见' if CONSOLE_VISIBLE else '隐藏'), None, enabled=False),
         )),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem('版本更新', on_open_upgrade),
         pystray.MenuItem('GitHub仓库', on_open_github),
-        pystray.MenuItem('赞助作者', on_donate),
         pystray.MenuItem('二维码生成插件', on_open_qr_plugin),
         pystray.MenuItem('退出', on_quit)
     )
@@ -9400,7 +10182,7 @@ def setup_tray():
             draw.text((12, 12), "P", fill='white')
         
         # 创建系统托盘图标
-        icon_title = '内网打印及扫描服务 - by 忆痕'
+        icon_title = '内网打印及扫描服务'
         
         icon = pystray.Icon('print_server', image, icon_title)
         icon.menu = build_menu(icon)
@@ -9495,8 +10277,8 @@ def check_windows_features():
     
     try:
         # 检查打印服务是否运行
-        result = subprocess.run(['sc', 'query', 'Spooler'], 
-                              capture_output=True, text=True, timeout=5)
+        result = subprocess.run(['sc', 'query', 'Spooler'],
+                              capture_output=True, text=True, encoding='gbk', errors='replace', timeout=5)
         if 'RUNNING' not in result.stdout:
             issues.append("Windows打印服务未运行")
             suggestions.append("启动打印服务：sc start Spooler")
@@ -9505,8 +10287,8 @@ def check_windows_features():
     
     try:
         # 检查Windows防火墙状态
-        result = subprocess.run(['netsh', 'advfirewall', 'show', 'allprofiles', 'state'], 
-                              capture_output=True, text=True, timeout=5)
+        result = subprocess.run(['netsh', 'advfirewall', 'show', 'allprofiles', 'state'],
+                              capture_output=True, text=True, encoding='gbk', errors='replace', timeout=5)
         if 'ON' in result.stdout:
             suggestions.append("如果无法访问服务，可能需要在防火墙中允许Python或此程序")
     except Exception:
@@ -9519,7 +10301,7 @@ if __name__ == '__main__':
         # 统一的控制台处理逻辑（所有 Windows 版本）
         if hasattr(sys, '_MEIPASS'):
             print(" 检测到exe文件运行模式")
-            print(" 内网打印及扫描服务 by 忆痕")
+            print(" 内网打印及扫描服务")
         
         # 无论是exe还是源码运行，都统一处理控制台
         try:
@@ -9580,8 +10362,7 @@ if __name__ == '__main__':
         
         print("=" * 60)
         print("              内网打印及扫描服务")
-        print("              作者：忆痕")
-        print("    GitHub: https://github.com/a937750307/lan-printing")
+        print("    GitHub: https://github.com/YXuuan/lan-printing_fork")
         print("=" * 60)
         
         # 检测中文计算机名
@@ -9889,10 +10670,8 @@ if __name__ == '__main__':
 5. 【依赖问题】重新下载完整版程序
 
  获取帮助：
-• GitHub Issues: https://github.com/a937750307/lan-printing/issues
+• GitHub Issues: https://github.com/YXuuan/lan-printing_fork/issues
 • 提交时请包含上述系统信息和错误详情
-
-开发者：忆痕
 
 --- 技术详情 (请复制给开发者) ---
 {full_traceback}
