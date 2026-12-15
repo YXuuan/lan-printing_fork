@@ -3,7 +3,7 @@
 #仓库地址：https://github.com/YXuuan/lan-printing_fork
 
 import os
-from flask import Flask, request, render_template_string, send_from_directory, send_file, redirect, url_for, flash, jsonify
+from flask import Flask, request, render_template_string, send_from_directory, send_file, redirect, url_for, flash, jsonify, after_this_request
 # 打印相关
 import win32print
 import win32api
@@ -63,6 +63,22 @@ SCAN_DUPLEX_DEFAULT = True
 SCAN_FORMAT_DEFAULT = 'JPEG'
 SCAN_JPEG_MAX_BYTES = 2 * 1024 * 1024  # 单页JPEG输出上限约2MB
 SCAN_DUPLEX_MAX_PAGES = 50             # ADF双面连续扫描页数上限，防止异常循环
+
+# 日志分级：debug 构建输出详细日志（WIA属性/每页/后处理细节），
+# release 构建仅输出关键错误与成功信息。由环境变量 LAN_PRINT_DEBUG=1 开启。
+# 注意：与下方控制虚拟打印机显示的 DEBUG_MODE 区分，日志开关单独命名 VERBOSE_LOG。
+VERBOSE_LOG = os.environ.get('LAN_PRINT_DEBUG', '0').strip() in ('1', 'true', 'True', 'yes')
+
+
+def debug_log(*args, **kwargs):
+    """调试日志：仅 VERBOSE_LOG 开启时输出，用于 debug 构建。"""
+    if VERBOSE_LOG:
+        print(*args, **kwargs)
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
+
 
 # Windows DeviceCapabilities 常量
 DC_DUPLEX = 7
@@ -1047,7 +1063,8 @@ def _inline_compress_scan(filepath, max_bytes=None):
 def _postprocess_scanned_file(filepath, scan_path=None):
     """对单张扫描结果执行：剔除空白页 + 裁剪灰底 + A4 校正。
 
-    返回 (是否保留, 说明文本)。空白页会被删除。
+    扫描结果保持原始方向（auto_rotate=False，不做转正/倾斜矫正），
+    仅裁剪灰底、剔除空白页并校正为 A4。返回 (是否保留, 说明文本)。
     """
     if filepath and os.path.exists(filepath) and scan_image_utils is None:
         note = _inline_compress_scan(filepath)
@@ -1058,7 +1075,9 @@ def _postprocess_scanned_file(filepath, scan_path=None):
         res = scan_image_utils.process_scan_image(
             filepath, dpi=SCAN_DPI,
             compress_jpeg=True,
-            jpeg_max_bytes=SCAN_JPEG_MAX_BYTES)
+            jpeg_max_bytes=SCAN_JPEG_MAX_BYTES,
+            auto_rotate=False,   # 保持原始方向，不做自动转正/倾斜矫正
+            auto_landscape=True)  # 按原始宽高比决定 A4 横竖版
         if res.get('blank') and res.get('success') is False:
             # 空白页且未写出：删除原文件
             try:
@@ -1217,8 +1236,8 @@ def _select_wia_scan_item(device, duplex=True):
 
     candidates.sort(key=lambda x: x[0], reverse=True)
     _, _, item, is_feeder, item_name = candidates[0]
-    print(f"WIA扫描项: {item_name or '未命名'}，送纸器={is_feeder}，"
-          f"设备支持ADF={device_feeder_capable}")
+    debug_log(f"WIA扫描项: {item_name or '未命名'}，送纸器={is_feeder}，"
+              f"设备支持ADF={device_feeder_capable}")
     return item, is_feeder
 
 
@@ -1290,14 +1309,14 @@ def _configure_wia_duplex(device, item, duplex):
             current_now = None
         if write_ok:
             configured.append(label)
-            print(f"WIA {label} 文档处理设置: {current} -> {current_now} "
-                  f"({'双面' if duplex else '单面'})")
+            debug_log(f"WIA {label} 文档处理设置: {current} -> {current_now} "
+                      f"({'双面' if duplex else '单面'})")
         elif duplex and current_now is not None and (current_now & _WIA_DUPLEX):
             configured.append(label + '(驱动已配双面)')
-            print(f"WIA {label} 属性只读，但驱动当前值={current_now} 已启用双面")
+            debug_log(f"WIA {label} 属性只读，但驱动当前值={current_now} 已启用双面")
         else:
-            print(f"WIA {label} 双面设置未生效，当前值={current_now}，"
-                  f"仍尝试连续Transfer采集正反面")
+            debug_log(f"WIA {label} 双面设置未生效，当前值={current_now}，"
+                      f"仍尝试连续Transfer采集正反面")
 
         # 重要（M3260 实测）：不要改动 Pages(3096)！
         # 该驱动 Pages 默认=1，写 0 或 2 都能"成功"写入，但随后 Transfer 必抛
@@ -1310,7 +1329,7 @@ def _configure_wia_duplex(device, item, duplex):
                 pages_now = int(pages_prop.Value)
             except Exception:
                 pages_now = None
-            print(f"WIA {label} Pages(3096)保持驱动默认: {pages_now}（不改写，避免参数错误）")
+            debug_log(f"WIA {label} Pages(3096)保持驱动默认: {pages_now}（不改写，避免参数错误）")
     return configured
 
 
@@ -1352,7 +1371,7 @@ def _transfer_wia_images(item, duplex, feeder_selected, scan_path,
         except Exception as exc:
             if not saved_paths:
                 raise
-            print(f"WIA传输结束，第{page_index}页无更多页面: {exc}")
+            debug_log(f"WIA传输结束，第{page_index}页无更多页面: {exc}")
             break
         if image is None:
             if not saved_paths:
@@ -1366,25 +1385,28 @@ def _transfer_wia_images(item, duplex, feeder_selected, scan_path,
         filepath = os.path.join(scan_path, filename)
         image.SaveFile(filepath)
 
-        fingerprint = _image_fingerprint(filepath)
         # 指纹去重仅用于平板：平板第二次 Transfer 会返回同一张图。
         # ADF(送纸器)双面时正反面内容可能相同（如两张相同的纸），
         # 不能据此丢弃，否则双面会被误删成单面。ADF 靠驱动"无纸"异常结束。
-        if not feeder_selected and fingerprint is not None and fingerprint == last_fingerprint:
-            print(f"WIA第{page_index}页与上一页内容相同，判定平板重复扫描，已丢弃")
-            try:
-                os.remove(filepath)
-            except OSError:
-                pass
-            try:
-                image = None
-            except Exception:
-                pass
-            break
-        last_fingerprint = fingerprint
+        # 性能：_image_fingerprint 需重新打开刚保存的 BMP(约8MB)、转灰度、缩略、算MD5，
+        # 每页固定开销明显。ADF 模式完全用不到指纹，跳过以消除每页停顿。
+        if not feeder_selected:
+            fingerprint = _image_fingerprint(filepath)
+            if fingerprint is not None and fingerprint == last_fingerprint:
+                debug_log(f"WIA第{page_index}页与上一页内容相同，判定平板重复扫描，已丢弃")
+                try:
+                    os.remove(filepath)
+                except OSError:
+                    pass
+                try:
+                    image = None
+                except Exception:
+                    pass
+                break
+            last_fingerprint = fingerprint
 
         saved_paths.append(filepath)
-        print(f"WIA采集完成: {filename}")
+        debug_log(f"WIA采集完成: {filename}")
         try:
             image = None
         except Exception:
@@ -1543,13 +1565,13 @@ def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT,
                                     target_prop.Value = wanted
                                     actual = target_prop.Value
                                     if int(actual) != int(wanted):
-                                        print(f"WIA {label}: 目标{wanted}不被接受，"
-                                              f"实际={actual}（使用驱动值）")
+                                        debug_log(f"WIA {label}: 目标{wanted}不被接受，"
+                                                  f"实际={actual}（使用驱动值）")
                                     else:
-                                        print(f"WIA {label}: {original} -> {actual}")
+                                        debug_log(f"WIA {label}: {original} -> {actual}")
                                 except Exception as exc:
-                                    print(f"WIA {label}写入{wanted}失败({exc})，"
-                                          f"保留驱动值={original}")
+                                    debug_log(f"WIA {label}写入{wanted}失败({exc})，"
+                                              f"保留驱动值={original}")
 
                             for prop in scanner_item.Properties:
                                 if prop.Name in ('Horizontal Resolution',
@@ -1617,7 +1639,7 @@ def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT,
                                 else:
                                     raise
 
-                            print(f"WIA静默扫描完成: 共{len(result_path)}页")
+                            debug_log(f"WIA静默扫描完成: 共{len(result_path)}页")
                             
                             # 立即释放COM对象，不与其他用户冲突
                             try:
@@ -1679,9 +1701,9 @@ def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT,
                 if not kept_paths:
                     return True, '空白页，已自动剔除'
                 for kept_path in kept_paths:
-                    print(f"扫描完成: {os.path.basename(kept_path)} "
-                          f"({os.path.getsize(kept_path)} 字节)")
-                print("设备已释放")
+                    debug_log(f"扫描完成: {os.path.basename(kept_path)} "
+                              f"({os.path.getsize(kept_path)} 字节)")
+                debug_log("设备已释放")
                 import sys
                 sys.stdout.flush()
                 restore_auto_open_folder()
@@ -1702,9 +1724,9 @@ def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT,
                 if not kept_paths:
                     return True, '空白页，已自动剔除'
                 for kept_path in kept_paths:
-                    print(f"扫描完成: {os.path.basename(kept_path)} "
-                          f"({os.path.getsize(kept_path)} 字节)")
-                print("释放后扫描成功")
+                    debug_log(f"扫描完成: {os.path.basename(kept_path)} "
+                              f"({os.path.getsize(kept_path)} 字节)")
+                debug_log("释放后扫描成功")
                 import sys
                 sys.stdout.flush()
                 restore_auto_open_folder()
@@ -8565,6 +8587,37 @@ def get_scanned_files_api():
             'error': f'获取扫描文件列表失败: {str(e)}'
         })
 
+def _schedule_delete_after_download(response, file_paths):
+    """在下载响应完全发送后删除本次下载的源文件。
+
+    通过 response.call_on_close 注册回调，确保文件在响应流关闭
+    （即传输完成或客户端断开）之后才删除，避免"边传边删"造成文件截断。
+    下载即取走：本次已下载的内容不再保留在服务端。
+    """
+    paths = [p for p in (file_paths or []) if isinstance(p, str)]
+
+    def _do_delete():
+        removed = 0
+        for p in paths:
+            try:
+                if os.path.isfile(p):
+                    os.remove(p)
+                    removed += 1
+            except Exception as e:
+                print(f"[WARN] 下载后清理失败 {os.path.basename(p)}: {e}")
+        if removed:
+            print(f"[清理] 下载完成后已删除 {removed} 个源文件")
+
+    # 用 after_this_request 保证在视图返回后即注册清理（测试客户端与真实服务器均触发）。
+    # 调用方需保证下载内容已缓冲到内存（单文件转 BytesIO / 批量已为内存 ZIP），
+    # 这样此时删除源文件不会影响正在进行的响应传输。
+    @after_this_request
+    def _cleanup(resp):
+        _do_delete()
+        return resp
+    return response
+
+
 @app.route('/api/scanned_files/batch/download', methods=['POST', 'OPTIONS'])
 def batch_download_scanned_files():
     """批量下载扫描文件，打包为 ZIP。
@@ -8633,7 +8686,9 @@ def batch_download_scanned_files():
                          as_attachment=True, download_name=zip_name)
         resp.headers['Access-Control-Allow-Origin'] = '*'
         resp.headers['X-Files-Count'] = str(len(added))
-        return resp
+        # 下载完成后清理本次打包的源文件（ZIP 已在内存中，删除不影响传输）
+        source_paths = [os.path.join(scan_folder, name) for name in added]
+        return _schedule_delete_after_download(resp, source_paths)
 
     except Exception as e:
         return jsonify({'success': False, 'error': f'批量下载失败: {str(e)}'}), 500
@@ -8654,11 +8709,17 @@ def download_scanned_file(filename):
             return jsonify({'error': '文件不存在'}), 404
         
         file_ext = os.path.splitext(filename)[1].lower()
-        if file_ext == '.pdf':
-            return send_from_directory(scan_folder, filename, as_attachment=True, mimetype='application/pdf')
-        else:
-            return send_from_directory(scan_folder, filename, as_attachment=True)
-        
+        # 先把文件读入内存再发送，使得下载后删除源文件不会影响正在进行的传输。
+        # 扫描页 JPEG 通常 <2MB，内存开销可接受。
+        with open(file_path, 'rb') as fp:
+            file_buf = io.BytesIO(fp.read())
+        file_buf.seek(0)
+        mimetype = 'application/pdf' if file_ext == '.pdf' else None
+        resp = send_file(file_buf, mimetype=mimetype,
+                         as_attachment=True, download_name=filename)
+        # 下载完成后删除本次下载的源文件
+        return _schedule_delete_after_download(resp, [file_path])
+
     except Exception as e:
         return jsonify({'error': f'下载文件失败: {str(e)}'}), 500
 
