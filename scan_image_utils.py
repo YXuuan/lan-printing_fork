@@ -632,14 +632,16 @@ def _save_jpeg_with_size_limit(image, out_path, max_bytes=JPEG_TARGET_MAX_BYTES)
 def process_scan_image(input_path, dpi=200, crop_gray=True, remove_blank=True,
                        output_path=None, compress_jpeg=True,
                        jpeg_max_bytes=JPEG_TARGET_MAX_BYTES,
-                       auto_rotate=True, auto_landscape=True):
+                       auto_rotate=False, auto_landscape=True):
     """扫描图像后处理主入口。
 
-    流程：读取 -> 方向检测与旋转 -> 灰底分析 -> 空白页判定 -> 裁剪灰底
+    流程：读取 -> [可选方向检测与旋转] -> 灰底分析 -> 空白页判定 -> 裁剪灰底
           -> A4 校正(自动横竖版) -> 保存
     空白页且 remove_blank=True 时不写出文件，并返回 blank=True。
 
-    auto_rotate=True 时根据内容自动检测方向并旋转到正立（如资产负债表横放时转90度）。
+    auto_rotate 默认 False：扫描结果保持原始方向，不做自动转正/倾斜矫正。
+    仅当调用方显式 auto_rotate=True 时才启用方向检测与 deskew。
+    裁剪灰底(crop_gray)与方向处理相互独立，始终按开关执行。
 
     返回 dict:
         success, blank, modified, src_size, out_size, a4_size,
