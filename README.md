@@ -40,19 +40,22 @@
 
 | 产物 | 说明 |
 |---|---|
-| `lan-printing_32bit.exe` | 32 位单文件 exe，正常运行版（精简日志） |
-| `lan-printing_64bit.exe` | 64 位单文件 exe，正常运行版（精简日志） |
-| `lan-printing_32bit_debug.exe` | 32 位调试版 exe，需配合 `start_debug_32bit.bat` 启动以输出详细日志 |
-| `lan-printing_64bit_debug.exe` | 64 位调试版 exe，需配合 `start_debug_64bit.bat` 启动 |
-| `start_debug_32bit.bat` / `start_debug_64bit.bat` | 设置 `LAN_PRINT_DEBUG=1` 后启动对应 debug exe |
+| `lan-printing_32bit.exe` | 32 位单文件 exe（正常模式：隐藏控制台、不落盘任何日志） |
+| `lan-printing_64bit.exe` | 64 位单文件 exe（同上） |
+| `start_debug_32bit.bat` / `start_debug_64bit.bat` | 设置 `LAN_PRINT_DEBUG=1` 后启动对应 exe，进入 debug 模式 |
 | `LanPrint_32bit_offline_20261215.zip` | 32 位便携 Python 3.7.9 + 全部依赖，双击 `启动服务.bat` |
 | `LanPrint_64bit_offline_20261215.zip` | 64 位便携 Python 3.7.9 + 全部依赖 |
 
-**debug 与 release 的区别**：debug 版输出 WIA 属性读写、每页 Transfer、后处理细节等详细日志；release 版仅保留关键错误与成功信息。两者业务功能一致。
+**正常模式与 debug 模式的区别**：两者是同一个 exe，仅启动方式不同，业务功能一致。
 
-> debug exe 直接双击运行不会输出详细日志；需通过 `start_debug_XX位.bat` 设置环境变量 `LAN_PRINT_DEBUG=1` 后再启动。
+| 模式 | 启动方式 | 控制台 | 日志文件 |
+|---|---|---|---|
+| 正常模式 | 直接双击 exe | 5 秒后隐藏 | **不落盘任何日志文件**（包括 `print_log.txt`） |
+| DEBUG 模式 | 双击 `start_debug_XX位.bat` | 保持可见、实时显示日志 | 写入 `debug_log.txt` 与 `print_log.txt`（均位于 exe 同目录） |
 
-**debug 日志去哪了**：开启 debug 后，详细日志会同时显示在控制台黑窗口，并写入 **`debug_log.txt`**（位于 exe 所在目录，即程序根目录，与 `print_log.txt` 操作日志相互独立）。每次启动会写入一段"DEBUG 会话开始"分隔标记。若程序目录不可写，则退回到脚本/exe 同目录或当前工作目录。
+> 仅由环境变量 `LAN_PRINT_DEBUG=1` 决定是否为 debug 模式；不再根据 exe 文件名判断。
+
+**debug 会话开始**时会写入一段分隔标记。若程序目录不可写，日志路径退回到脚本/exe 同目录或当前工作目录。
 
 **扫描流程日志**（`[SCAN]` 前缀，仅 debug 模式）：覆盖扫描开始 `SCAN_START`、逐页进度 `PAGE_TRANSFER_START` / `PAGE_SAVED` / `PAGE_ABORTED`、正常无纸结束 `TRANSFER_END`、卡纸或其他异常终止 `TRANSFER_ABNORMAL`（会明确提示"扫描仪内可能仍有纸张未处理完"）、达到页数上限且可能仍有纸 `TRANSFER_LIMIT_REACHED`、错误 `TRANSFER_ERROR` / `SESSION_ERROR`、超时 `TIMEOUT`、状态切换 `STATE_BUSY` / `STATE_IDLE` / `STATE_RESET`。每条含时间戳、页码 `page`、已采页数 `pages_done`、总页数 `pages_total`、送纸器状态 `feeder`（WIA 3087，含 FEED_READY/PAPER_JAM 等标志）、触发原因 `reason` 及上下文。用于排查"扫描中途停止但纸未扫完"等场景；这些日志为只读观测，不改变扫描行为。
 
