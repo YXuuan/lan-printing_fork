@@ -50,7 +50,7 @@
 
 **debug 日志去哪了**：开启 debug 后，详细日志会同时显示在控制台黑窗口，并写入 **`debug_log.txt`**（位于 exe 所在目录，即程序根目录，与 `print_log.txt` 操作日志相互独立）。每次启动会写入一段"DEBUG 会话开始"分隔标记。若程序目录不可写，则退回到脚本/exe 同目录或当前工作目录。
 
-**扫描流程日志**（`[SCAN]` 前缀，仅 debug 模式）：覆盖扫描开始 `SCAN_START`、逐页进度 `PAGE_TRANSFER_START` / `PAGE_SAVED` / `PAGE_ABORTED`、结束原因 `TRANSFER_END`、达到页数上限且可能仍有纸 `TRANSFER_LIMIT_REACHED`、错误 `TRANSFER_ERROR` / `SESSION_ERROR`、超时 `TIMEOUT`、状态切换 `STATE_BUSY` / `STATE_IDLE` / `STATE_RESET`。每条含时间戳、页码 `page`、已采页数 `pages_done`、总页数 `pages_total`、送纸器状态 `feeder`（WIA 3087，含 FEED_READY/PAPER_JAM 等标志）、触发原因 `reason` 及上下文。用于排查"扫描中途停止但纸未扫完"等场景；这些日志为只读观测，不改变扫描行为。
+**扫描流程日志**（`[SCAN]` 前缀，仅 debug 模式）：覆盖扫描开始 `SCAN_START`、逐页进度 `PAGE_TRANSFER_START` / `PAGE_SAVED` / `PAGE_ABORTED`、正常无纸结束 `TRANSFER_END`、卡纸或其他异常终止 `TRANSFER_ABNORMAL`（会明确提示"扫描仪内可能仍有纸张未处理完"）、达到页数上限且可能仍有纸 `TRANSFER_LIMIT_REACHED`、错误 `TRANSFER_ERROR` / `SESSION_ERROR`、超时 `TIMEOUT`、状态切换 `STATE_BUSY` / `STATE_IDLE` / `STATE_RESET`。每条含时间戳、页码 `page`、已采页数 `pages_done`、总页数 `pages_total`、送纸器状态 `feeder`（WIA 3087，含 FEED_READY/PAPER_JAM 等标志）、触发原因 `reason` 及上下文。用于排查"扫描中途停止但纸未扫完"等场景；这些日志为只读观测，不改变扫描行为。
 
 ## 源码运行
 
