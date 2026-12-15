@@ -4,62 +4,59 @@
 
 > 本仓库：`https://github.com/YXuuan/lan-printing_fork`
 
-## 新增 / 增强功能
-
-在原生 2.6 版本基础上，完成以下改造：
+## 功能
 
 1. **单 / 双面扫描选择，默认双面**
-   - 扫描页新增「单面 / 双面」下拉框，默认双面。
-   - 针对 WIA 双面扫描做了真机适配：正确写入 `Document Handling Select(3088)=FEEDER|DUPLEX`，**不改写 `Pages(3096)`**（部分驱动改写会导致参数错误），并自动识别 ADF 送纸器。
-   - 双面扫描连续 Transfer 正反两面，输出 `_001`、`_002` 两页。
+   - 扫描页提供「单面 / 双面」下拉框，默认双面。
+   - WIA 双面真机适配：写入 `Document Handling Select(3088)=FEEDER|DUPLEX`，不改写 `Pages(3096)`（部分驱动改写会触发参数错误），自动识别 ADF 送纸器；连续 Transfer 采集正反两面。
 
-2. **自动剔除空白页**
-   - 扫描后自动判定并删除空白页，避免多余文件。
+2. **扫描结果保持原始方向**
+   - 不做自动转正、不做倾斜矫正。扫描出来的页面方向即原始方向，由摆放方式决定。
 
-3. **自动识别并裁剪扫描灰底，校正为 A4**
-   - 基于**文字行方向**自动判断页面朝向（横放 / 倒置自动转正），表格线方向作辅助佐证，红色印章位置区分 90°/270°。
-   - 自动检测并矫正 ±5° 内的扫描倾斜（deskew）。
-   - **动态识别白色纸张主体**进行裁剪，干净去除扫描灰底背景。
-   - 按内容方向输出固定 A4 分辨率（150dpi）：横版 `1754×1240` / 竖版 `1240×1754`，等比缩放不拉伸。
+3. **自动裁剪灰底，校正为 A4**
+   - 动态识别白色纸张主体进行裁剪，干净去除扫描灰底背景。
+   - 按原始宽高比输出固定 A4 分辨率（150dpi）：横版 `1754×1240` / 竖版 `1240×1754`，等比缩放不拉伸。
+   - 自动剔除空白页。
 
-4. **扫描结果批量下载**
-   - 扫描文件列表支持多选，一键打包 ZIP 下载。
+4. **下载后自动清理**
+   - 单文件下载、批量下载完成后，自动删除本次已下载的源文件。
+   - 即"下载即取走"：下载后的文件不再保留在服务端扫描列表中。
 
-5. **默认 JPEG，压缩至约 1~2MB**
-   - 扫描结果默认 JPEG 格式，自动调节质量 / 尺寸，将单页控制在约 2MB 以内。
+5. **扫描提速**
+   - ADF 模式跳过每页指纹计算；关闭方向检测与 deskew，消除每页固定开销。
 
-6. **默认进入「扫描」页**
+6. **默认 JPEG，压缩至约 1~2MB**；默认进入「扫描」页。
 
-## 离线包（推荐）
+## 发布产物（Release）
 
-Release 页面提供两个**免安装、开箱即用**的离线包，内含便携 Python 3.7.9 与全部依赖，适合无网络的内网环境：
+| 产物 | 说明 |
+|---|---|
+| `lan-printing_32bit.exe` | 32 位单文件 exe，正常运行版（精简日志） |
+| `lan-printing_64bit.exe` | 64 位单文件 exe，正常运行版（精简日志） |
+| `lan-printing_32bit_debug.exe` | 32 位调试版 exe，需配合 `start_debug_32bit.bat` 启动以输出详细日志 |
+| `lan-printing_64bit_debug.exe` | 64 位调试版 exe，需配合 `start_debug_64bit.bat` 启动 |
+| `start_debug_32bit.bat` / `start_debug_64bit.bat` | 设置 `LAN_PRINT_DEBUG=1` 后启动对应 debug exe |
+| `LanPrint_32bit_offline_20261215.zip` | 32 位便携 Python 3.7.9 + 全部依赖，双击 `启动服务.bat` |
+| `LanPrint_64bit_offline_20261215.zip` | 64 位便携 Python 3.7.9 + 全部依赖 |
 
-| 包 | 适用系统 | 启动方式 |
-|---|---|---|
-| `LanPrint_32位离线包_20261212.zip` | Windows 32 位（也兼容 64 位） | 解压后双击 `启动服务.bat` |
-| `LanPrint_64位离线包_20261212.zip` | Windows 64 位 | 解压后双击 `启动服务.bat` |
+**debug 与 release 的区别**：debug 版输出 WIA 属性读写、每页 Transfer、后处理细节等详细日志；release 版仅保留关键错误与成功信息。两者业务功能一致。
 
-使用步骤：
-
-1. 下载对应位数的离线包并解压。
-2. 双击 `启动服务.bat`，按提示等待服务启动。
-3. 浏览器访问控制台显示的 IP 和端口（默认 `5000`），例如 `http://192.168.1.10:5000`。
-4. 局域网内其他设备可用同样的地址访问。
-
-> 若 `win32com` 首次冷启动异常，bat 已将临时目录指向包内 `_temp`，无需额外配置。
+> debug exe 直接双击运行不会输出详细日志；需通过 `start_debug_XX位.bat` 设置环境变量 `LAN_PRINT_DEBUG=1` 后再启动。
 
 ## 源码运行
 
-需要 Python 3.7 环境及 `requirements` 中的依赖（Flask、Pillow、pywin32、comtypes、WMI、pystray、pdf2image、requests、pysnmp 等）：
+需要 Python 3.7 环境及依赖（Flask、Pillow、pywin32、comtypes、WMI、pystray、pdf2image、requests、pysnmp 等）：
 
 ```bash
 python print_server2.6.py --port=5000
+# 详细日志
+set LAN_PRINT_DEBUG=1 && python print_server2.6.py --port=5000
 ```
 
 源码说明：
 
-- `print_server2.6.py`：主程序（Web 服务、WIA 扫描、打印、托盘）。
-- `scan_image_utils.py`：扫描图像后处理（方向识别 / 倾斜矫正 / 灰底裁剪 / A4 校正 / JPEG 压缩），纯 Pillow 实现。
+- `print_server2.6.py`：主程序（Web 服务、WIA 扫描、打印、下载清理、托盘）。
+- `scan_image_utils.py`：扫描后处理（灰底裁剪 / A4 校正 / JPEG 压缩），纯 Pillow 实现；方向调整默认关闭。
 
 ## 已验证环境
 
