@@ -117,6 +117,76 @@ def debug_log(*args, **kwargs):
         pass  # 日志写入失败不应影响主流程
 
 
+# ---- 扫描流程结构化日志（仅 debug 模式，不影响扫描行为）----
+# 覆盖：扫描开始/逐页进度/剩余纸张/停止·暂停·取消/异常·超时/状态切换。
+# 统一字段：时间戳、事件、页码、已采页数、剩余纸状态、触发原因、上下文。
+_WIA_DPS_DOCUMENT_HANDLING_STATUS = 3087  # 只读：送纸器/平板/双面器当前状态
+
+
+def _read_feeder_status(device, item):
+    """只读探测 WIA 送纸器状态(3087)，返回 (原始值, 可读标记串)。
+
+    依据 wiadef.h / WIA_DPS_DOCUMENT_HANDLING_STATUS：
+    FEED_READY=送纸器有纸、DUP_READY=双面器就绪、FLAT_READY=平板就绪、
+    PAPER_JAM=卡纸、PATH_COVER_UP=纸路盖打开、MULTIPLE_FEED=多页进纸、
+    DEVICE_ATTENTION=需人工干预、LAMP_ERR=灯故障。
+    仅读取，不写入，不改变扫描行为。
+    """
+    flags = [
+        (0x00000001, 'DUP_READY'), (0x00000002, 'FEED_READY'),
+        (0x00000004, 'FLAT_READY'), (0x00000008, 'FLAT_COVER_UP'),
+        (0x00000010, 'PATH_COVER_UP'), (0x00000020, 'PAPER_JAM'),
+        (0x00000040, 'DEVICE_ATTENTION'), (0x00000080, 'LAMP_ERR'),
+        (0x00000100, 'MULTIPLE_FEED'),
+    ]
+    for target in (device, item):
+        prop = _get_wia_property(target, property_id=_WIA_DPS_DOCUMENT_HANDLING_STATUS)
+        if prop is None:
+            continue
+        try:
+            val = int(prop.Value)
+            names = [n for bit, n in flags if val & bit]
+            return val, ('|'.join(names) if names else 'NONE')
+        except Exception:
+            continue
+    return None, 'UNAVAILABLE'
+
+
+def scan_event(event, page=None, pages_done=None, pages_total=None,
+               feeder=None, reason=None, **context):
+    """扫描流程结构化调试日志。仅 VERBOSE_LOG 开启时输出。
+
+    feeder 可传 (raw_value, flag_string) 二元组；也接受字符串。
+    所有参数最终写入 debug_log（控制台 + debug_log.txt）。
+    """
+    if not VERBOSE_LOG:
+        return
+    feeder_val, feeder_txt = '', ''
+    if isinstance(feeder, (tuple, list)) and len(feeder) >= 2:
+        feeder_val, feeder_txt = feeder[0], feeder[1]
+    elif feeder is not None:
+        feeder_txt = str(feeder)
+    parts = [
+        '[SCAN] event=%s' % event,
+        'ts=%s' % datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3],
+    ]
+    if page is not None:
+        parts.append('page=%s' % page)
+    if pages_done is not None:
+        parts.append('pages_done=%s' % pages_done)
+    if pages_total is not None:
+        parts.append('pages_total=%s' % pages_total)
+    if feeder_txt:
+        parts.append('feeder=%s' % feeder_txt)
+        if feeder_val != '':
+            parts.append('feeder_raw=%s' % feeder_val)
+    if reason:
+        parts.append('reason=%s' % reason)
+    for k, v in context.items():
+        parts.append('%s=%s' % (k, v))
+    debug_log(' '.join(parts))
+
+
 # Windows DeviceCapabilities 常量
 DC_DUPLEX = 7
 DC_COLORDEVICE = 32
@@ -1401,18 +1471,43 @@ def _transfer_wia_images(item, duplex, feeder_selected, scan_path,
     max_pages = SCAN_DUPLEX_MAX_PAGES if multi_page else 1
     saved_paths = []
     last_fingerprint = None
+    session_id = timestamp  # 与文件名一致，便于跨页关联
+    scan_event('TRANSFER_BEGIN', pages_total=max_pages,
+               session=session_id, mode=('双面' if multi_page else '单面'),
+               feeder=('ADF' if feeder_selected else '平板'),
+               fmt=ext, dpi=dpi, reason='开始批量Transfer')
 
     for page_index in range(1, max_pages + 1):
+        feeder_status = _read_feeder_status(None, item)
+        scan_event('PAGE_TRANSFER_START', page=page_index,
+                   pages_done=len(saved_paths), pages_total=max_pages,
+                   feeder=feeder_status, session=session_id,
+                   reason='发起第%d页Transfer' % page_index)
         try:
             image = item.Transfer()
         except Exception as exc:
+            # 关键：区分"无纸正常结束"与其他异常；并记录结束瞬间的剩余纸状态
+            feeder_end = _read_feeder_status(None, item)
             if not saved_paths:
+                scan_event('TRANSFER_ERROR', page=page_index, pages_done=0,
+                           feeder=feeder_end, session=session_id,
+                           reason='首页即失败', error=str(exc))
                 raise
+            scan_event('TRANSFER_END', page=page_index, pages_done=len(saved_paths),
+                       pages_total=max_pages, feeder=feeder_end, session=session_id,
+                       reason='Transfer异常(通常为无纸或已取完)', error=str(exc))
             debug_log(f"WIA传输结束，第{page_index}页无更多页面: {exc}")
             break
         if image is None:
+            feeder_end = _read_feeder_status(None, item)
             if not saved_paths:
+                scan_event('TRANSFER_ERROR', page=page_index, pages_done=0,
+                           feeder=feeder_end, session=session_id,
+                           reason='Transfer返回None', error='image is None')
                 raise RuntimeError('WIA Transfer 未返回图像')
+            scan_event('TRANSFER_END', page=page_index, pages_done=len(saved_paths),
+                       feeder=feeder_end, session=session_id,
+                       reason='Transfer返回None', error='image is None')
             break
 
         if multi_page:
@@ -1431,6 +1526,9 @@ def _transfer_wia_images(item, duplex, feeder_selected, scan_path,
             fingerprint = _image_fingerprint(filepath)
             if fingerprint is not None and fingerprint == last_fingerprint:
                 debug_log(f"WIA第{page_index}页与上一页内容相同，判定平板重复扫描，已丢弃")
+                scan_event('PAGE_ABORTED', page=page_index, pages_done=len(saved_paths),
+                           feeder=feeder_status, session=session_id,
+                           reason='平板重复内容(与上一页指纹相同)', file=filename)
                 try:
                     os.remove(filepath)
                 except OSError:
@@ -1444,13 +1542,28 @@ def _transfer_wia_images(item, duplex, feeder_selected, scan_path,
 
         saved_paths.append(filepath)
         debug_log(f"WIA采集完成: {filename}")
+        scan_event('PAGE_SAVED', page=page_index, pages_done=len(saved_paths),
+                   pages_total=max_pages, feeder=feeder_status, session=session_id,
+                   reason='Transfer图像已保存', file=filename,
+                   bytes=os.path.getsize(filepath) if os.path.exists(filepath) else 0)
         try:
             image = None
         except Exception:
             pass
 
         if not multi_page:
+            scan_event('TRANSFER_END', page=page_index, pages_done=len(saved_paths),
+                       feeder=_read_feeder_status(None, item), session=session_id,
+                       reason='单面扫描完成(仅取1页)')
             break
+
+    else:
+        # for 循环未被 break 打断 = 达到 max_pages 上限。
+        # 这正是"扫描中途停止但送纸器仍有剩余纸"的典型场景，必须显式告警。
+        feeder_end = _read_feeder_status(None, item)
+        scan_event('TRANSFER_LIMIT_REACHED', pages_done=len(saved_paths),
+                   pages_total=max_pages, feeder=feeder_end, session=session_id,
+                   reason=('达到单批最大页数上限%d页，可能仍有剩余纸张未扫描' % max_pages))
 
     return saved_paths
 
@@ -1502,7 +1615,13 @@ def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT,
     
     try:
         print(f"启动扫描: {scanner_name} ({scanner_id}), 双面={duplex}, DPI={dpi}")
-        
+        scan_event('SCAN_START', pages_total=(SCAN_DUPLEX_MAX_PAGES if duplex else 1),
+                   session=datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:-3],
+                   scanner=scanner_name, scanner_id=scanner_id,
+                   duplex=duplex, dpi=dpi, fmt=scan_format,
+                   client=DEVICE_STATUS.get('scan_client', ''),
+                   reason='收到扫描请求')
+
         if scan_path is None:
             # 创建扫描文件专用目录 - 统一使用PathManager管理
             scan_path = path_manager.get_scan_dir()
@@ -1587,6 +1706,13 @@ def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT,
                             if item is None:
                                 raise RuntimeError('未找到可扫描的WIA项目')
                             scanner_item = item
+
+                            scan_event('SESSION_BEGIN', pages_total=(
+                                SCAN_DUPLEX_MAX_PAGES if duplex else 1),
+                                feeder=_read_feeder_status(device, item),
+                                session=datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:-3],
+                                scanner=scanner_name, duplex=duplex, dpi=dpi,
+                                reason='WIA设备已连接并开始静默扫描')
 
                             # 配置扫描设置（颜色、分辨率等）
                             # 注意：M3260 的分辨率属性是 LIST 类型(SubType=2)，
@@ -1728,6 +1854,8 @@ def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT,
 
                 except Exception as e:
                     print(f"WIA扫描失败: {e}")
+                    scan_event('SESSION_ERROR', reason='WIA静默扫描异常',
+                               error=str(e), pages_done=0)
                     return False, None
             
             # 尝试WIA静默扫描
@@ -1744,6 +1872,10 @@ def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT,
                 import sys
                 sys.stdout.flush()
                 restore_auto_open_folder()
+                scan_event('SESSION_END', pages_done=len(kept_paths),
+                           pages_total=(SCAN_DUPLEX_MAX_PAGES if duplex else 1),
+                           reason='扫描成功完成', files=','.join(
+                               os.path.basename(p) for p in kept_paths))
                 return True, _scan_success_message(kept_paths, note)
             
             # 如果WIA扫描失败，检查是否是设备被锁定导致的
@@ -1767,6 +1899,10 @@ def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT,
                 import sys
                 sys.stdout.flush()
                 restore_auto_open_folder()
+                scan_event('SESSION_END', pages_done=len(kept_paths),
+                           pages_total=(SCAN_DUPLEX_MAX_PAGES if duplex else 1),
+                           reason='扫描成功完成', files=','.join(
+                               os.path.basename(p) for p in kept_paths))
                 return True, _scan_success_message(kept_paths, note)
             
             # 方案3: 使用scanimage命令行工具进行静默扫描（如果已安装）或使用更简单的WIA方法
@@ -2024,26 +2160,37 @@ WScript.Quit 0
                         print(f"VBS扫描成功: {os.path.basename(kept_path)} "
                               f"({os.path.getsize(kept_path)} 字节)")
                     restore_auto_open_folder()
+                    scan_event('SESSION_END', pages_done=len(kept_paths),
+                               pages_total=(SCAN_DUPLEX_MAX_PAGES if duplex else 1),
+                               reason='VBS兜底扫描成功完成', files=','.join(
+                                   os.path.basename(p) for p in kept_paths))
                     return True, _scan_success_message(kept_paths, note)
                 else:
                     print("扫描未生成有效文件")
                     
             except subprocess.TimeoutExpired:
                 print("扫描超时")
+                scan_event('TIMEOUT', reason='VBS兜底扫描子进程超时',
+                           pages_done=0)
             except Exception as e:
                 print(f"扫描执行异常: {e}")
+                scan_event('SESSION_ERROR', reason='VBS兜底扫描执行异常',
+                           error=str(e), pages_done=0)
             
             # 扫描失败
+            scan_event('SESSION_END', reason='所有扫描方案均失败', pages_done=0)
             restore_auto_open_folder()
             return False, "扫描执行失败。请确保扫描仪已连接。"
         
         except Exception as e:
             print(f"扫描异常: {e}")
+            scan_event('SESSION_ERROR', reason='扫描流程异常(内层)', error=str(e))
             restore_auto_open_folder()
             return False, f"扫描异常: {str(e)}"
     
     except Exception as e:
         print(f"扫描功能异常: {e}")
+        scan_event('SESSION_ERROR', reason='扫描功能异常(外层)', error=str(e))
         return False, f"扫描异常: {str(e)}"
 
 
@@ -2763,6 +2910,10 @@ def api_release_scanner():
         # 同时重置扫描状态
         if DEVICE_STATUS['is_scanning']:
             print("重置扫描设备状态")
+            scan_event('STATE_RESET', reason='强制释放WIA设备时重置扫描状态',
+                       client=DEVICE_STATUS.get('scan_client', ''),
+                       elapsed=(round(time.time() - DEVICE_STATUS['scan_start_time'], 1)
+                                if DEVICE_STATUS.get('scan_start_time') else 0))
             DEVICE_STATUS['is_scanning'] = False
             DEVICE_STATUS['scan_start_time'] = None
             DEVICE_STATUS['scan_client'] = ''
@@ -2862,7 +3013,9 @@ def api_trigger_scan():
         DEVICE_STATUS['is_scanning'] = True
         DEVICE_STATUS['scan_start_time'] = time.time()
         DEVICE_STATUS['scan_client'] = client_ip
-        
+        scan_event('STATE_BUSY', reason='api_trigger_scan置位is_scanning',
+                   client=client_ip, duplex=duplex, fmt=scan_format)
+
         try:
             # 执行扫描
             ok, message = start_scan_silent(scanner_id, scanner_name, scan_format, duplex=duplex)
@@ -2890,6 +3043,10 @@ def api_trigger_scan():
         
         finally:
             # 标记扫描结束
+            scan_event('STATE_IDLE', reason='api_trigger_scan扫描流程结束',
+                       client=DEVICE_STATUS.get('scan_client', ''),
+                       elapsed=(round(time.time() - DEVICE_STATUS['scan_start_time'], 1)
+                                if DEVICE_STATUS.get('scan_start_time') else 0))
             DEVICE_STATUS['is_scanning'] = False
             DEVICE_STATUS['scan_start_time'] = None
             DEVICE_STATUS['scan_client'] = ''
@@ -8508,6 +8665,9 @@ def get_device_status():
     if DEVICE_STATUS['is_scanning'] and DEVICE_STATUS['scan_start_time']:
         if current_time - DEVICE_STATUS['scan_start_time'] > 60:  # 60秒超时
             print("[TIMEOUT] 扫描任务超时（60秒），重置状态")
+            scan_event('TIMEOUT', reason='扫描超过60秒未结束，强制重置状态',
+                       client=DEVICE_STATUS.get('scan_client', ''), elapsed=60,
+                       pages_done='未知(流程已超时)')
             DEVICE_STATUS['is_scanning'] = False
             DEVICE_STATUS['scan_start_time'] = None
             DEVICE_STATUS['scan_client'] = ''
@@ -8568,12 +8728,18 @@ def scan_document():
         DEVICE_STATUS['is_scanning'] = True
         DEVICE_STATUS['scan_start_time'] = time.time()
         DEVICE_STATUS['scan_client'] = client_info
-        
+        scan_event('STATE_BUSY', reason='scan_document置位is_scanning',
+                   client=client_info, duplex=duplex, fmt=scan_format)
+
         try:
             # 执行扫描
             success, message = start_scan_silent(scanner_id, scanner_name, scan_format, duplex=duplex)
         finally:
             # 无论成功失败都要重置扫描状态
+            scan_event('STATE_IDLE', reason='scan_document扫描流程结束',
+                       client=client_info,
+                       elapsed=(round(time.time() - DEVICE_STATUS['scan_start_time'], 1)
+                                if DEVICE_STATUS.get('scan_start_time') else 0))
             DEVICE_STATUS['is_scanning'] = False
             DEVICE_STATUS['scan_start_time'] = None
             DEVICE_STATUS['scan_client'] = ''
