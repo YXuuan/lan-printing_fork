@@ -28,6 +28,7 @@ import json
 import math
 import io
 import hashlib
+import random
 import zipfile
 #编码相关
 import ctypes
@@ -62,12 +63,24 @@ SCAN_DPI = 150
 SCAN_DUPLEX_DEFAULT = True
 SCAN_FORMAT_DEFAULT = 'JPEG'
 SCAN_JPEG_MAX_BYTES = 2 * 1024 * 1024  # 单页JPEG输出上限约2MB
-SCAN_DUPLEX_MAX_PAGES = 50             # ADF双面连续扫描页数上限，防止异常循环
+# ADF双面连续扫描页数上限，防止异常循环；可通过环境变量按需提高以覆盖大批量纸张。
+SCAN_DUPLEX_MAX_PAGES = int(os.environ.get('LAN_PRINT_MAX_PAGES', '50'))
+if SCAN_DUPLEX_MAX_PAGES < 1:
+    SCAN_DUPLEX_MAX_PAGES = 50
 
 # 日志分级：debug 构建输出详细日志（WIA属性/每页/后处理细节），
-# release 构建仅输出关键错误与成功信息。由环境变量 LAN_PRINT_DEBUG=1 开启。
+# release 构建仅输出关键错误与成功信息。
+# 判定优先级：
+#   1) 环境变量 LAN_PRINT_DEBUG=1（源码运行/手动指定）
+#   2) exe 文件名含 "_debug"（debug 构建自动开启，不依赖 bat 是否设置环境变量）
 # 注意：与下方控制虚拟打印机显示的 DEBUG_MODE 区分，日志开关单独命名 VERBOSE_LOG。
-VERBOSE_LOG = os.environ.get('LAN_PRINT_DEBUG', '0').strip() in ('1', 'true', 'True', 'yes')
+try:
+    _exe_name = os.path.basename(sys.executable) if getattr(sys, 'frozen', False) \
+        else os.path.basename(sys.argv[0])
+except Exception:
+    _exe_name = ''
+VERBOSE_LOG = (os.environ.get('LAN_PRINT_DEBUG', '0').strip() in ('1', 'true', 'True', 'yes')
+               or '_debug' in _exe_name.lower())
 
 
 _DEBUG_LOG_PATH = None
@@ -214,6 +227,54 @@ DEVICE_STATUS = {
     'print_client': '',
     'scan_client': ''
 }
+
+# 异步扫描任务状态：task_id -> {status, pages_total, pages_done, pages[], error, ...}
+# 每页 Transfer 并处理后即时更新，供前端轮询实时展示进度与已处理文件。
+SCAN_TASKS = {}
+SCAN_TASKS_LOCK = threading.Lock()
+
+
+def _scan_task_init(task_id, total_hint):
+    with SCAN_TASKS_LOCK:
+        SCAN_TASKS[task_id] = {
+            'status': 'running',        # running / done / error / cancelled
+            'pages_total': total_hint,  # 预期页数（双面为上限，实际以无纸结束为准）
+            'pages_done': 0,
+            'pages': [],                # 已处理页: [{page, filename, size, created, message}]
+            'error': '',
+            'message': '',
+            'started_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            'finished_at': '',
+        }
+
+
+def _scan_task_update(task_id, **fields):
+    with SCAN_TASKS_LOCK:
+        t = SCAN_TASKS.get(task_id)
+        if t is not None:
+            t.update(fields)
+
+
+def _scan_task_add_page(task_id, page_index, filename, size, message=''):
+    with SCAN_TASKS_LOCK:
+        t = SCAN_TASKS.get(task_id)
+        if t is None:
+            return
+        t['pages'].append({
+            'page': page_index,
+            'filename': filename,
+            'size': size,
+            'created': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            'message': message,
+        })
+        t['pages_done'] = len(t['pages'])
+
+
+def _scan_task_get(task_id):
+    with SCAN_TASKS_LOCK:
+        t = SCAN_TASKS.get(task_id)
+        return dict(t) if t is not None else None
+
 
 # 调试模式：如果True，则显示虚拟打印机（用于无物理打印机的测试环境）
 # 调试模式：如果False，则不显示虚拟打印机
@@ -1452,12 +1513,16 @@ def _image_fingerprint(filepath):
 
 
 def _transfer_wia_images(item, duplex, feeder_selected, scan_path,
-                         scan_format, dpi, timestamp):
+                         scan_format, dpi, timestamp, page_callback=None):
     """执行一次或多次 WIA Transfer，返回保存后的文件路径列表。
 
     双面扫描不依赖驱动是否暴露送纸器属性：部分一体机（如 HP M3260）在
     Windows 扫描配置文件中已设定双面，但 WIA 属性为只读，程序无法改写。
     因此选择双面时一律连续 Transfer，靠内容指纹去重处理平板重复扫描。
+
+    page_callback(filepath, page_index) 可选：每页保存后同步调用，用于异步
+    场景下"每扫完一张就立即处理后处理并让前端可见"。回调不改变 Transfer
+    循环与返回结果，仅在保存后多一次通知。
     """
     if item is None:
         return []
@@ -1546,6 +1611,12 @@ def _transfer_wia_images(item, duplex, feeder_selected, scan_path,
                    pages_total=max_pages, feeder=feeder_status, session=session_id,
                    reason='Transfer图像已保存', file=filename,
                    bytes=os.path.getsize(filepath) if os.path.exists(filepath) else 0)
+        # 异步回调：每页保存后立即通知外部（后处理 + 前端可见 + 进度更新）
+        if page_callback:
+            try:
+                page_callback(filepath, page_index)
+            except Exception as _cb_exc:
+                debug_log(f"[WARN] 页面回调异常(不影响扫描): {_cb_exc}")
         try:
             image = None
         except Exception:
@@ -1596,11 +1667,13 @@ def _scan_success_message(paths, note=''):
 
 
 def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT, scan_path=None,
-                      duplex=None, dpi=None):
+                      duplex=None, dpi=None, task_id=None, page_callback=None):
     """扫描功能 - 全程静默扫描，不打开任何窗口或文件夹。
 
     duplex: True=双面(默认)，False=单面
     dpi:    扫描/输出分辨率，决定 A4 输出像素尺寸，默认 SCAN_DPI
+    task_id/page_callback: 异步进度支持。task_id 用于更新 SCAN_TASKS；
+        page_callback 在每页保存后立即调用（后处理+前端可见）。
     """
     import subprocess
     import datetime
@@ -1616,7 +1689,7 @@ def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT,
     try:
         print(f"启动扫描: {scanner_name} ({scanner_id}), 双面={duplex}, DPI={dpi}")
         scan_event('SCAN_START', pages_total=(SCAN_DUPLEX_MAX_PAGES if duplex else 1),
-                   session=datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:-3],
+                   session=datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:-3],
                    scanner=scanner_name, scanner_id=scanner_id,
                    duplex=duplex, dpi=dpi, fmt=scan_format,
                    client=DEVICE_STATUS.get('scan_client', ''),
@@ -1710,7 +1783,7 @@ def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT,
                             scan_event('SESSION_BEGIN', pages_total=(
                                 SCAN_DUPLEX_MAX_PAGES if duplex else 1),
                                 feeder=_read_feeder_status(device, item),
-                                session=datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:-3],
+                                session=datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:-3],
                                 scanner=scanner_name, duplex=duplex, dpi=dpi,
                                 reason='WIA设备已连接并开始静默扫描')
 
@@ -1757,7 +1830,8 @@ def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT,
                             try:
                                 result_path = _transfer_wia_images(
                                     scanner_item, duplex, feeder_selected,
-                                    scan_path, scan_format, dpi, timestamp)
+                                    scan_path, scan_format, dpi, timestamp,
+                                    page_callback=page_callback)
                             except Exception as _transfer_exc:
                                 # 部分驱动（如 M3260）不接受 Pages=2，Transfer 会抛
                                 # E_INVALIDARG(0x80070057)。降级：把 Pages 设回 1，
@@ -1798,7 +1872,8 @@ def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT,
                                     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
                                     result_path = _transfer_wia_images(
                                         scanner_item, False, feeder_selected,
-                                        scan_path, scan_format, dpi, timestamp)
+                                        scan_path, scan_format, dpi, timestamp,
+                                        page_callback=page_callback)
                                 else:
                                     raise
 
@@ -1862,7 +1937,12 @@ def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT,
             success, result = silent_wia_scan()
             if success and result:
                 paths = result if isinstance(result, (list, tuple)) else [result]
-                kept_paths, note = _postprocess_scanned_files(paths, scan_path)
+                if page_callback:
+                    # 异步模式：每页已在 callback 中后处理并更新进度，此处跳过批量后处理
+                    kept_paths = [p for p in paths if p and os.path.exists(p)]
+                    note = ''
+                else:
+                    kept_paths, note = _postprocess_scanned_files(paths, scan_path)
                 if not kept_paths:
                     return True, '空白页，已自动剔除'
                 for kept_path in kept_paths:
@@ -1889,7 +1969,12 @@ def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT,
             success, result = silent_wia_scan()
             if success and result:
                 paths = result if isinstance(result, (list, tuple)) else [result]
-                kept_paths, note = _postprocess_scanned_files(paths, scan_path)
+                if page_callback:
+                    # 异步模式：每页已在 callback 中后处理并更新进度，此处跳过批量后处理
+                    kept_paths = [p for p in paths if p and os.path.exists(p)]
+                    note = ''
+                else:
+                    kept_paths, note = _postprocess_scanned_files(paths, scan_path)
                 if not kept_paths:
                     return True, '空白页，已自动剔除'
                 for kept_path in kept_paths:
@@ -2938,6 +3023,114 @@ def api_release_scanner():
             'error': '操作异常',
             'detail': str(e)
         }), 500
+
+
+# API: 异步扫描（立即返回 task_id，后台逐页扫描并实时更新进度）
+@app.route('/api/scan/async', methods=['POST', 'OPTIONS'])
+def api_scan_async():
+    """异步扫描：POST 后立即返回 task_id；后台线程逐页 Transfer，
+    每页保存即后处理并更新进度，前端轮询 /api/scan/progress 实时展示。
+
+    POST JSON 与 /api/scan 相同：scanner_id/scanner_name/format/duplex。
+    """
+    if request.method == 'OPTIONS':
+        resp = app.make_default_options_response()
+        resp.headers['Access-Control-Allow-Origin'] = '*'
+        resp.headers['Access-Control-Allow-Methods'] = 'POST, OPTIONS'
+        resp.headers['Access-Control-Allow-Headers'] = 'Content-Type'
+        return resp
+
+    try:
+        data = request.get_json(silent=True) or {}
+        scanner_id = data.get('scanner_id', 'default')
+        scanner_name = data.get('scanner_name', '通用扫描')
+        scan_format = data.get('format', SCAN_FORMAT_DEFAULT).upper()
+        duplex = _parse_duplex(data.get('duplex', 'double'))
+        client_ip = get_client_ip()
+
+        if DEVICE_STATUS.get('is_scanning'):
+            return jsonify({'status': 'error', 'error': '扫描器正在忙碌中',
+                            'detail': '请稍后再试', 'client_ip': client_ip}), 409
+
+        task_id = datetime.now().strftime('%Y%m%d%H%M%S%f') + '_' + str(random.randint(100, 999))
+        _scan_task_init(task_id, SCAN_DUPLEX_MAX_PAGES if duplex else 1)
+        _scan_task_update(task_id, client=client_ip, scanner=scanner_name)
+
+        def _page_cb(filepath, page_index):
+            # 每页保存后立即后处理（裁剪/A4/压缩），并让前端可见
+            keep, note = _postprocess_scanned_file(filepath, path_manager.get_scan_dir())
+            filename = os.path.basename(filepath)
+            size = os.path.getsize(filepath) if os.path.exists(filepath) else 0
+            if not keep or not os.path.exists(filepath):
+                _scan_task_add_page(task_id, page_index, filename, 0,
+                                    message='空白页已剔除' if not keep else note)
+                scan_event('PAGE_DONE', page=page_index, reason='空白页剔除',
+                           session=task_id, file=filename)
+            else:
+                _scan_task_add_page(task_id, page_index, filename, size, message=note)
+                scan_event('PAGE_DONE', page=page_index, reason='已处理后实时可见',
+                           session=task_id, file=filename, bytes=size)
+            # 刷新前端列表由前端轮询 progress 时按 pages_done 触发
+
+        def _worker():
+            try:
+                DEVICE_STATUS['is_scanning'] = True
+                DEVICE_STATUS['scan_start_time'] = time.time()
+                DEVICE_STATUS['scan_client'] = client_ip
+                scan_event('STATE_BUSY', client=client_ip, session=task_id,
+                           reason='异步扫描线程启动')
+                ok, message = start_scan_silent(
+                    scanner_id, scanner_name, scan_format,
+                    duplex=duplex, task_id=task_id, page_callback=_page_cb)
+                _scan_task_update(
+                    task_id,
+                    status='done' if ok else 'error',
+                    message=message or '',
+                    error='' if ok else (message or '扫描失败'),
+                    finished_at=datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+                scan_event('SESSION_END', session=task_id, pages_done=_scan_task_get(task_id)['pages_done'],
+                           reason='异步扫描完成' if ok else '异步扫描失败', status=('done' if ok else 'error'))
+            except Exception as e:
+                _scan_task_update(task_id, status='error', error=str(e),
+                                  finished_at=datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+                scan_event('SESSION_ERROR', session=task_id, reason='异步扫描线程异常', error=str(e))
+                print(f"[ERROR] 异步扫描线程异常: {e}")
+            finally:
+                DEVICE_STATUS['is_scanning'] = False
+                DEVICE_STATUS['scan_start_time'] = None
+                DEVICE_STATUS['scan_client'] = ''
+                scan_event('STATE_IDLE', session=task_id, reason='异步扫描线程结束')
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        resp = jsonify({'status': 'success', 'success': True, 'task_id': task_id,
+                        'message': '扫描已开始，请查看实时进度', 'client_ip': client_ip})
+        resp.headers['Access-Control-Allow-Origin'] = '*'
+        return resp
+
+    except Exception as e:
+        return jsonify({'status': 'error', 'error': f'启动异步扫描失败: {str(e)}'}), 500
+
+
+@app.route('/api/scan/progress', methods=['GET', 'OPTIONS'])
+def api_scan_progress():
+    """查询异步扫描进度：GET /api/scan/progress?task_id=xxx"""
+    if request.method == 'OPTIONS':
+        resp = app.make_default_options_response()
+        resp.headers['Access-Control-Allow-Origin'] = '*'
+        resp.headers['Access-Control-Allow-Methods'] = 'GET, OPTIONS'
+        resp.headers['Access-Control-Allow-Headers'] = 'Content-Type'
+        return resp
+    task_id = request.args.get('task_id', '')
+    if not task_id:
+        return jsonify({'success': False, 'error': '缺少 task_id'}), 400
+    info = _scan_task_get(task_id)
+    if info is None:
+        return jsonify({'success': False, 'error': '任务不存在或已过期'}), 404
+    resp = jsonify({'success': True, **info})
+    resp.headers['Access-Control-Allow-Origin'] = '*'
+    resp.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
+    return resp
 
 
 # API: 触发扫描（返回扫描结果信息或错误）- 支持内网穿透
@@ -4525,57 +4718,132 @@ function startScan() {
     performScan();
 }
 
-// 执行实际的扫描操作
+// 执行实际的扫描操作（异步：逐页实时展示）
 function performScan() {
     const scannerSelect = document.getElementById('scannerSelect');
     const formatSelect = document.getElementById('formatSelect');
     const duplexSelect = document.getElementById('scanDuplexSelect');
     const scanButton = document.getElementById('scanButton');
-    
-    // 显示扫描进度
+
     scanButton.disabled = true;
     scanButton.innerHTML = ' 扫描中... 请勿关闭';
-    
-    // 创建JSON数据
+
     const requestData = {
         scanner_id: scannerSelect.value,
         scanner_name: scannerSelect.options[scannerSelect.selectedIndex].text,
         format: formatSelect.value,
         duplex: duplexSelect ? duplexSelect.value : 'double'
     };
-    
-    // 发送扫描请求
-    fetch('/api/scan', {
+
+    fetch('/api/scan/async', {
         method: 'POST',
-        headers: {
-            'Content-Type': 'application/json'
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(requestData)
     })
     .then(response => response.json())
     .then(data => {
-        if (data.status === 'success' || data.status === 'warning') {
-            showAlert(data.status === 'success' ? 'success' : 'warning', ` ${data.message}`);
-            
-            // 扫描成功或部分成功后刷新文件列表
-            setTimeout(() => {
-                if (typeof refreshScannedFiles === 'function') {
-                    refreshScannedFiles();
-                }
-            }, 2000);
-        } else {
-            showAlert('danger', ` 扫描失败: ${data.error}`);
+        if (data.status !== 'success' || !data.task_id) {
+            showAlert('danger', ` 扫描启动失败: ${data.error || '未知错误'}`);
+            scanButton.disabled = false;
+            scanButton.innerHTML = ' 开始扫描';
+            return;
         }
+        // 启动成功，开始轮询进度
+        pollScanProgress(data.task_id, scanButton);
     })
     .catch(error => {
         console.error('扫描请求失败:', error);
         showAlert('danger', ` 扫描请求失败: ${error.message || error}`);
-    })
-    .finally(() => {
-        // 恢复扫描按钮
         scanButton.disabled = false;
         scanButton.innerHTML = ' 开始扫描';
     });
+}
+
+// 轮询异步扫描进度：每页完成即时刷新列表，保留错误与整体完成状态
+function pollScanProgress(taskId, scanButton) {
+    const statusArea = document.getElementById('scanStatusArea');
+    const successAlert = document.getElementById('scanSuccessAlert');
+    const successMessage = document.getElementById('scanSuccessMessage');
+    const errorAlert = document.getElementById('scanErrorAlert');
+    const errorMessage = document.getElementById('scanErrorMessage');
+    let lastPagesDone = -1;
+    let pollCount = 0;
+
+    function render(info) {
+        if (!statusArea) return;
+        const done = info.pages_done || 0;
+        const total = info.pages_total || 0;
+        statusArea.style.display = 'block';
+        if (info.status === 'running') {
+            if (errorAlert) errorAlert.style.display = 'none';
+            if (successAlert) {
+                successAlert.style.display = 'block';
+                successAlert.className = 'alert alert-info';
+                const names = (info.pages || []).map(p => p.filename).join('、');
+                successMessage.innerHTML =
+                    `<strong>扫描进行中...</strong> 已处理 ${done} 页${total ? ' / 预计 ' + total + ' 页' : ''}` +
+                    (names ? `<br><small>已生成：${names}</small>` : '');
+            }
+            scanButton.innerHTML = ` 扫描中 ${done} 页...`;
+        }
+    }
+
+    function poll() {
+        fetch('/api/scan/progress?task_id=' + encodeURIComponent(taskId))
+        .then(r => r.json())
+        .then(info => {
+            if (!info.success) {
+                showAlert('danger', ` 进度查询失败: ${info.error || ''}`);
+                return;
+            }
+            render(info);
+            // 每有新页完成，立即刷新扫描文件列表（实时展示）
+            if (info.pages_done > lastPagesDone) {
+                lastPagesDone = info.pages_done;
+                if (typeof refreshScannedFiles === 'function') refreshScannedFiles();
+            }
+            if (info.status === 'done' || info.status === 'error') {
+                // 整体完成：显示最终状态
+                if (statusArea) statusArea.style.display = 'block';
+                if (info.status === 'done') {
+                    if (errorAlert) errorAlert.style.display = 'none';
+                    if (successAlert) {
+                        successAlert.style.display = 'block';
+                        successAlert.className = 'alert alert-success';
+                        successMessage.innerHTML =
+                            `<strong>扫描完成</strong> 共处理 ${info.pages_done} 页` +
+                            (info.message ? `<br>${info.message}` : '');
+                    }
+                    showAlert('success', ` 扫描完成，共 ${info.pages_done} 页`);
+                } else {
+                    if (successAlert) successAlert.style.display = 'none';
+                    if (errorAlert) {
+                        errorAlert.style.display = 'block';
+                        errorMessage.textContent = info.error || info.message || '扫描失败';
+                    }
+                    showAlert('danger', ` 扫描失败: ${info.error || info.message || ''}`);
+                }
+                if (typeof refreshScannedFiles === 'function') refreshScannedFiles();
+                scanButton.disabled = false;
+                scanButton.innerHTML = ' 开始扫描';
+                return;  // 结束轮询
+            }
+            pollCount++;
+            // 兜底：最多轮询 10 分钟，防止无限轮询
+            if (pollCount > 600) {
+                showAlert('warning', ' 扫描进度查询超时，请手动刷新列表');
+                scanButton.disabled = false;
+                scanButton.innerHTML = ' 开始扫描';
+                return;
+            }
+            setTimeout(poll, 600);
+        })
+        .catch(err => {
+            console.error('进度查询异常:', err);
+            setTimeout(poll, 1200);  // 网络抖动不中断轮询
+        });
+    }
+    poll();
 }
 
 // 显示扫描进行中的遮罩层
