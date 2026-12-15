@@ -30,6 +30,7 @@ import io
 import hashlib
 import random
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 #编码相关
 import ctypes
 import locale
@@ -63,10 +64,11 @@ SCAN_DPI = 150
 SCAN_DUPLEX_DEFAULT = True
 SCAN_FORMAT_DEFAULT = 'JPEG'
 SCAN_JPEG_MAX_BYTES = 2 * 1024 * 1024  # 单页JPEG输出上限约2MB
-# ADF双面连续扫描页数上限，防止异常循环；可通过环境变量按需提高以覆盖大批量纸张。
-SCAN_DUPLEX_MAX_PAGES = int(os.environ.get('LAN_PRINT_MAX_PAGES', '50'))
+# ADF双面连续扫描页数上限：仅作为异常兜底，正常情况靠驱动"无纸"异常自然结束。
+# 默认设为足够大(9999)，确保"扫到送纸器无纸"为止；可用 LAN_PRINT_MAX_PAGES 覆盖。
+SCAN_DUPLEX_MAX_PAGES = int(os.environ.get('LAN_PRINT_MAX_PAGES', '9999'))
 if SCAN_DUPLEX_MAX_PAGES < 1:
-    SCAN_DUPLEX_MAX_PAGES = 50
+    SCAN_DUPLEX_MAX_PAGES = 9999
 
 # 日志分级：debug 构建输出详细日志（WIA属性/每页/后处理细节），
 # release 构建仅输出关键错误与成功信息。
@@ -267,7 +269,8 @@ def _scan_task_init(task_id, total_hint):
         SCAN_TASKS[task_id] = {
             'status': 'running',        # running / done / error / cancelled
             'pages_total': total_hint,  # 预期页数（双面为上限，实际以无纸结束为准）
-            'pages_done': 0,
+            'captured': 0,              # 已采集页数（Transfer 完成，后处理可能仍在进行）
+            'pages_done': 0,            # 已处理后页面数（前端据此实时展示）
             'pages': [],                # 已处理页: [{page, filename, size, created, message}]
             'error': '',
             'message': '',
@@ -1705,13 +1708,16 @@ def _scan_success_message(paths, note=''):
 
 
 def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT, scan_path=None,
-                      duplex=None, dpi=None, task_id=None, page_callback=None):
+                      duplex=None, dpi=None, task_id=None, page_callback=None, scheme='auto'):
     """扫描功能 - 全程静默扫描，不打开任何窗口或文件夹。
 
     duplex: True=双面(默认)，False=单面
     dpi:    扫描/输出分辨率，决定 A4 输出像素尺寸，默认 SCAN_DPI
     task_id/page_callback: 异步进度支持。task_id 用于更新 SCAN_TASKS；
         page_callback 在每页保存后立即调用（后处理+前端可见）。
+    scheme: 扫描方案。auto=自动依次尝试(默认，保持原行为)；
+        wia=仅WIA静默扫描；scanimage=仅SANE scanimage；vbs=仅VBS兼容方案。
+        用于换电脑/扫描仪时手动切换兼容方案。
     """
     import subprocess
     import datetime
@@ -1723,9 +1729,21 @@ def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT,
         duplex = SCAN_DUPLEX_DEFAULT
     if dpi is None:
         dpi = SCAN_DPI
-    
+    # 扫描方案开关：auto 保持原有"WIA→重试→scanimage/VBS"顺序兜底
+    scheme = (scheme or 'auto').lower()
+    _scheme_map = {
+        'auto':      {'wia': True, 'scanimage': True, 'vbs': True},
+        'wia':       {'wia': True, 'scanimage': False, 'vbs': False},
+        'scanimage': {'wia': False, 'scanimage': True, 'vbs': False},
+        'vbs':       {'wia': False, 'scanimage': False, 'vbs': True},
+    }
+    allow = _scheme_map.get(scheme, _scheme_map['auto'])
+    allow_wia, allow_scanimage, allow_vbs = allow['wia'], allow['scanimage'], allow['vbs']
+    scan_event('SCHEME_SELECTED', reason='扫描方案选择', scheme=scheme,
+               allow_wia=allow_wia, allow_scanimage=allow_scanimage, allow_vbs=allow_vbs)
+
     try:
-        print(f"启动扫描: {scanner_name} ({scanner_id}), 双面={duplex}, DPI={dpi}")
+        print(f"启动扫描: {scanner_name} ({scanner_id}), 双面={duplex}, DPI={dpi}, 方案={scheme}")
         scan_event('SCAN_START', pages_total=(SCAN_DUPLEX_MAX_PAGES if duplex else 1),
                    session=datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:-3],
                    scanner=scanner_name, scanner_id=scanner_id,
@@ -1787,6 +1805,9 @@ def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT,
         try:
             # 方案1: 使用WIA COM对象进行直接的静默扫描（无窗口）
             def silent_wia_scan():
+                if not allow_wia:
+                    scan_event('SCHEME_SKIP', reason='当前方案未启用WIA，跳过', scheme=scheme)
+                    return False, None
                 device_manager = None
                 device = None
                 item = None
@@ -2042,7 +2063,11 @@ def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT,
                 scan_filepath_back = os.path.join(scan_path, f"{scan_prefix}_B.jpg")
                 
                 # 尝试方案A: 使用scanimage（SANE - 如果已安装）
+                if not allow_scanimage:
+                    scan_event('SCHEME_SKIP', reason='当前方案未启用scanimage，跳过', scheme=scheme)
                 try:
+                    if not allow_scanimage:
+                        raise FileNotFoundError('scanimage disabled by scheme')
                     scanimage_cmd = ['scanimage', '--scan-mode', 'Color', '--resolution', str(dpi)]
                     if duplex:
                         scanimage_cmd.append('--duplex')
@@ -2237,6 +2262,9 @@ WScript.Quit 0
                     with open(vbs_path, 'w', encoding='utf-8') as f:
                         f.write(vbs_script)
                 
+                if not allow_vbs:
+                    scan_event('SCHEME_SKIP', reason='当前方案未启用VBS，跳过', scheme=scheme)
+                    raise RuntimeError('VBS disabled by scheme')
                 print(f"执行VBS扫描脚本...")
                 result = subprocess.run(['cscript.exe', '//Nologo', vbs_path],
                                       capture_output=True,
@@ -3084,6 +3112,7 @@ def api_scan_async():
         scanner_name = data.get('scanner_name', '通用扫描')
         scan_format = data.get('format', SCAN_FORMAT_DEFAULT).upper()
         duplex = _parse_duplex(data.get('duplex', 'double'))
+        scheme = data.get('scheme', 'auto') or 'auto'
         client_ip = get_client_ip()
 
         if DEVICE_STATUS.get('is_scanning'):
@@ -3094,21 +3123,43 @@ def api_scan_async():
         _scan_task_init(task_id, SCAN_DUPLEX_MAX_PAGES if duplex else 1)
         _scan_task_update(task_id, client=client_ip, scanner=scanner_name)
 
-        def _page_cb(filepath, page_index):
-            # 每页保存后立即后处理（裁剪/A4/压缩），并让前端可见
-            keep, note = _postprocess_scanned_file(filepath, path_manager.get_scan_dir())
+        # 后处理线程池：Transfer 循环只管一张接一张采集，后处理在独立线程并行执行。
+        # 这样消除"每扫完一页等后处理完才扫下一页"的停顿（Windows 扫描仪原生连续进纸）。
+        executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='scanpost')
+        pending = []  # 已提交的后处理 Future
+
+        def _postprocess_one(filepath, page_index):
+            """后台线程：对单页做后处理，完成后更新任务进度（前端实时可见）。"""
             filename = os.path.basename(filepath)
-            size = os.path.getsize(filepath) if os.path.exists(filepath) else 0
-            if not keep or not os.path.exists(filepath):
+            try:
+                keep, note = _postprocess_scanned_file(filepath, path_manager.get_scan_dir())
+                size = os.path.getsize(filepath) if os.path.exists(filepath) else 0
+                if not keep or not os.path.exists(filepath):
+                    _scan_task_add_page(task_id, page_index, filename, 0,
+                                        message='空白页已剔除' if not keep else note)
+                    scan_event('PAGE_DONE', page=page_index, reason='空白页剔除',
+                               session=task_id, file=filename)
+                else:
+                    _scan_task_add_page(task_id, page_index, filename, size, message=note)
+                    scan_event('PAGE_DONE', page=page_index, reason='后处理完成并实时可见',
+                               session=task_id, file=filename, bytes=size)
+            except Exception as pe:
                 _scan_task_add_page(task_id, page_index, filename, 0,
-                                    message='空白页已剔除' if not keep else note)
-                scan_event('PAGE_DONE', page=page_index, reason='空白页剔除',
-                           session=task_id, file=filename)
-            else:
-                _scan_task_add_page(task_id, page_index, filename, size, message=note)
-                scan_event('PAGE_DONE', page=page_index, reason='已处理后实时可见',
-                           session=task_id, file=filename, bytes=size)
-            # 刷新前端列表由前端轮询 progress 时按 pages_done 触发
+                                    message='后处理异常，保留原图')
+                scan_event('PAGE_ERROR', page=page_index, reason='单页后处理异常',
+                           session=task_id, file=filename, error=str(pe))
+
+        def _page_cb(filepath, page_index):
+            # 快速回调：仅更新"已采集"计数并提交后处理，绝不阻塞 Transfer 循环
+            with SCAN_TASKS_LOCK:
+                t = SCAN_TASKS.get(task_id)
+                if t is not None:
+                    t['captured'] = t.get('captured', 0) + 1
+            fut = executor.submit(_postprocess_one, filepath, page_index)
+            pending.append(fut)
+            scan_event('PAGE_CAPTURED', page=page_index,
+                       captured=_scan_task_get(task_id).get('captured', 0),
+                       session=task_id, reason='采集完成，后处理已排入后台')
 
         def _worker():
             try:
@@ -3119,7 +3170,15 @@ def api_scan_async():
                            reason='异步扫描线程启动')
                 ok, message = start_scan_silent(
                     scanner_id, scanner_name, scan_format,
-                    duplex=duplex, task_id=task_id, page_callback=_page_cb)
+                    duplex=duplex, task_id=task_id, page_callback=_page_cb,
+                    scheme=scheme)
+                # 等待所有后台后处理完成，再标记整体完成（前端此时已逐页可见）
+                for fut in pending:
+                    try:
+                        fut.result()
+                    except Exception as pe:
+                        scan_event('PAGE_ERROR', session=task_id,
+                                   reason='等待后处理完成时发现异常', error=str(pe))
                 _scan_task_update(
                     task_id,
                     status='done' if ok else 'error',
@@ -3134,6 +3193,7 @@ def api_scan_async():
                 scan_event('SESSION_ERROR', session=task_id, reason='异步扫描线程异常', error=str(e))
                 print(f"[ERROR] 异步扫描线程异常: {e}")
             finally:
+                executor.shutdown(wait=True)
                 DEVICE_STATUS['is_scanning'] = False
                 DEVICE_STATUS['scan_start_time'] = None
                 DEVICE_STATUS['scan_client'] = ''
@@ -3217,7 +3277,8 @@ def api_trigger_scan():
         scanner_name = data.get('scanner_name', '通用扫描')
         scan_format = data.get('format', SCAN_FORMAT_DEFAULT).upper()
         duplex = _parse_duplex(data.get('duplex', 'double'))
-        
+        scheme = data.get('scheme', 'auto') or 'auto'
+
         # 获取客户端IP（支持内网穿透的代理转发）
         client_ip = request.headers.get('X-Forwarded-For', '').split(',')[0].strip() or request.remote_addr
         
@@ -3249,7 +3310,7 @@ def api_trigger_scan():
 
         try:
             # 执行扫描
-            ok, message = start_scan_silent(scanner_id, scanner_name, scan_format, duplex=duplex)
+            ok, message = start_scan_silent(scanner_id, scanner_name, scan_format, duplex=duplex, scheme=scheme)
             
             # 计算扫描耗时
             scan_time = int(time.time() - DEVICE_STATUS['scan_start_time'])
@@ -4118,6 +4179,15 @@ HTML = '''
                                 <option value="single">单面扫描</option>
                             </select>
                         </div>
+                        <div class="col-md-3">
+                            <label class="form-label">扫描方案</label>
+                            <select name="scheme" class="form-select" id="scanSchemeSelect" spellcheck="false">
+                                <option value="auto" selected>自动（推荐，依次尝试）</option>
+                                <option value="wia">WIA 静默（速度快，连续进纸）</option>
+                                <option value="vbs">VBS 兼容（老设备/换电脑）</option>
+                                <option value="scanimage">scanimage（SANE/Linux）</option>
+                            </select>
+                        </div>
                     </form>
 
                     <!-- 开始扫描按钮：独占一行，横向占满 -->
@@ -4766,11 +4836,13 @@ function performScan() {
     scanButton.disabled = true;
     scanButton.innerHTML = ' 扫描中... 请勿关闭';
 
+    const schemeSelect = document.getElementById('scanSchemeSelect');
     const requestData = {
         scanner_id: scannerSelect.value,
         scanner_name: scannerSelect.options[scannerSelect.selectedIndex].text,
         format: formatSelect.value,
-        duplex: duplexSelect ? duplexSelect.value : 'double'
+        duplex: duplexSelect ? duplexSelect.value : 'double',
+        scheme: schemeSelect ? schemeSelect.value : 'auto'
     };
 
     fetch('/api/scan/async', {
