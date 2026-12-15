@@ -71,19 +71,11 @@ SCAN_DUPLEX_MAX_PAGES = int(os.environ.get('LAN_PRINT_MAX_PAGES', '9999'))
 if SCAN_DUPLEX_MAX_PAGES < 1:
     SCAN_DUPLEX_MAX_PAGES = 9999
 
-# 日志分级：debug 构建输出详细日志（WIA属性/每页/后处理细节），
-# release 构建仅输出关键错误与成功信息。
-# 判定优先级：
-#   1) 环境变量 LAN_PRINT_DEBUG=1（源码运行/手动指定）
-#   2) exe 文件名含 "_debug"（debug 构建自动开启，不依赖 bat 是否设置环境变量）
+# 日志分级：仅由环境变量 LAN_PRINT_DEBUG=1 决定（由 debug 启动脚本设置）。
+# - debug 模式：控制台实时显示详细日志、不隐藏控制台、输出 debug_log.txt 与 print_log.txt
+# - 正常模式：隐藏控制台、不落盘任何日志文件（包括 print_log.txt）
 # 注意：与下方控制虚拟打印机显示的 DEBUG_MODE 区分，日志开关单独命名 VERBOSE_LOG。
-try:
-    _exe_name = os.path.basename(sys.executable) if getattr(sys, 'frozen', False) \
-        else os.path.basename(sys.argv[0])
-except Exception:
-    _exe_name = ''
-VERBOSE_LOG = (os.environ.get('LAN_PRINT_DEBUG', '0').strip() in ('1', 'true', 'True', 'yes')
-               or '_debug' in _exe_name.lower())
+VERBOSE_LOG = os.environ.get('LAN_PRINT_DEBUG', '0').strip() in ('1', 'true', 'True', 'yes')
 
 
 _DEBUG_LOG_PATH = None
@@ -2977,6 +2969,20 @@ UPLOAD_FOLDER = path_manager.get_upload_dir()
 LOG_FILE = path_manager.get_log_path()
 path_manager.ensure_data_dirs()
 
+
+def log_file_write(line):
+    """写入 print_log.txt：仅 DEBUG 模式落盘。
+
+    正常模式（VERBOSE_LOG=False）完全不写任何日志文件，包括 print_log.txt。
+    """
+    if not VERBOSE_LOG:
+        return
+    try:
+        with open(LOG_FILE, 'a', encoding='utf-8') as f:
+            f.write(line or '')
+    except Exception:
+        pass
+
 # 添加请求后钩子，进行资源清理
 @app.after_request
 def after_request(response):
@@ -4225,7 +4231,8 @@ HTML = '''
                     <h5 class="mb-0"><i class="bi bi-upc-scan"></i>  扫描功能</h5>
                 </div>
                 <div class="card-body">
-                    <form id="scanForm" class="row g-3">
+                    <form id="scanForm">
+                      <div class="row g-3">
                         <div class="col-md-6">
                             <label class="form-label">选择扫描仪 
                                   <button type="button" class="btn btn-sm inline-refresh-btn" onclick="refreshScannerList()" title="刷新扫描仪列表">
@@ -4287,6 +4294,7 @@ HTML = '''
                             <input type="text" name="batch_name" class="form-control" id="scanBatchNameInput"
                                    placeholder="例如：合同（留空则 scan_日期_时间）" spellcheck="false" maxlength="64">
                         </div>
+                      </div>
                     </form>
 
                     <!-- 开始扫描按钮：独占一行，横向占满 -->
@@ -6144,8 +6152,7 @@ def log_print(filename, printer, copies, duplex, papersize, quality, client_info
         printer_safe = printer.encode('utf-8', errors='replace').decode('utf-8')
         client_info_safe = client_info.encode('utf-8', errors='replace').decode('utf-8')
         
-        with open(LOG_FILE, 'a', encoding='utf-8') as f:
-            f.write(f"{datetime.now()} 客户端: {client_info_safe} 打印: {filename_safe} 打印机: {printer_safe} 份数: {copies} 模式: {duplex_text} 纸张: {papersize} 质量: {quality}\n")
+        log_file_write(f"{datetime.now()} 客户端: {client_info_safe} 打印: {filename_safe} 打印机: {printer_safe} 份数: {copies} 模式: {duplex_text} 纸张: {papersize} 质量: {quality}\n")
     except Exception as e:
         # 如果日志写入失败，至少输出错误提示
         try:
@@ -6159,8 +6166,7 @@ def log_print(filename, printer, copies, duplex, papersize, quality, client_info
 def log_scan(scanner_name, scan_format, client_info, message):
     """记录扫描操作日志"""
     try:
-        with open(LOG_FILE, 'a', encoding='utf-8') as f:
-            f.write(f"{datetime.now()} 客户端: {client_info} 扫描: 扫描仪={scanner_name} 格式={scan_format} 结果={message}\n")
+        log_file_write(f"{datetime.now()} 客户端: {client_info} 扫描: 扫描仪={scanner_name} 格式={scan_format} 结果={message}\n")
     except Exception as e:
         print(f"记录扫描日志失败: {e}")
 
@@ -9050,8 +9056,7 @@ def delete_file_api():
             cancelled_count = len(cancel_result['cancelled'])
             cancelled_info = f", 取消了 {cancelled_count} 个打印任务" if cancelled_count > 0 else ""
             log_message = f"{datetime.now()} 客户端: {client_ip} 删除文件: {filename}{cancelled_info}"
-            with open(LOG_FILE, 'a', encoding='utf-8') as f:
-                f.write(log_message + "\n")
+            log_file_write(log_message + "\n")
             print(f"日志记录成功: {log_message}")
         except Exception as log_error:
             print(f"日志记录失败: {log_error}")
@@ -9122,8 +9127,7 @@ def delete_all_files_api():
         client_ip = request.remote_addr or '未知IP'
         queue_info = f", 清空了 {cleared_jobs} 个打印任务" if cleared_jobs > 0 else ""
         log_message = f"{datetime.now()} 客户端: {client_ip} 清空队列: 删除了 {deleted_count} 个文件{queue_info}"
-        with open(LOG_FILE, 'a', encoding='utf-8') as f:
-            f.write(log_message + "\n")
+        log_file_write(log_message + "\n")
         
         # 构建响应消息
         response_message = f'已删除 {deleted_count} 个文件'
@@ -9522,8 +9526,7 @@ def print_scanned_file(filename):
             print(f" {message}")
             
             # 记录打印日志
-            with open(LOG_FILE, 'a', encoding='utf-8') as f:
-                f.write(f"{datetime.now()} 客户端: {client_info} 打印扫描文件: {filename} -> {printer_name} (份数: {copies})\n")
+            log_file_write(f"{datetime.now()} 客户端: {client_info} 打印扫描文件: {filename} -> {printer_name} (份数: {copies})\n")
             
             return jsonify({
                 'success': True,
@@ -9565,8 +9568,7 @@ def delete_scanned_file(filename):
         
         # 获取客户端信息并记录日志
         client_info = get_client_info()
-        with open(LOG_FILE, 'a', encoding='utf-8') as f:
-            f.write(f"{datetime.now()} 客户端: {client_info} 删除扫描文件: {filename}\n")
+        log_file_write(f"{datetime.now()} 客户端: {client_info} 删除扫描文件: {filename}\n")
         
         print(f"扫描文件已删除: {filename}")
         
@@ -9616,8 +9618,7 @@ def clear_all_scanned_files():
         
         # 记录日志
         client_info = get_client_info()
-        with open(LOG_FILE, 'a', encoding='utf-8') as f:
-            f.write(f"{datetime.now()} 客户端: {client_info} 清空扫描队列: 删除了 {deleted_count} 个文件\n")
+        log_file_write(f"{datetime.now()} 客户端: {client_info} 清空扫描队列: 删除了 {deleted_count} 个文件\n")
         
         print(f"扫描队列已清空: 删除了 {deleted_count} 个文件")
         
@@ -9706,8 +9707,7 @@ def clear_print_queue_api():
         # 记录日志
         client_ip = request.remote_addr or '未知IP'
         log_message = f"{datetime.now()} 客户端: {client_ip} 清空打印队列: {message}"
-        with open(LOG_FILE, 'a', encoding='utf-8') as f:
-            f.write(log_message + "\n")
+        log_file_write(log_message + "\n")
         
         return jsonify({
             'success': True,
@@ -10855,7 +10855,7 @@ def on_view_log_info(icon, item):
             from tkinter import messagebox
             root = tk.Tk()
             root.withdraw()
-            messagebox.showinfo("日志信息", " 日志文件不存在")
+            messagebox.showinfo("日志信息", " 当前为正常模式，不产生日志文件。请用 debug 启动脚本运行以记录日志。")
             root.destroy()
     except Exception as e:
         print(f"查看日志信息失败: {e}")
@@ -11144,8 +11144,12 @@ if __name__ == '__main__':
             user32 = ctypes.windll.user32
             
             CONSOLE_WINDOW = kernel32.GetConsoleWindow()
-            
-            if CONSOLE_WINDOW:
+
+            if VERBOSE_LOG:
+                # DEBUG 模式：保持控制台可见，不等待、不隐藏，便于实时查看日志
+                CONSOLE_VISIBLE = True
+                print("\n[DEBUG模式] 控制台保持可见，详细日志实时显示并写入 debug_log.txt")
+            elif CONSOLE_WINDOW:
                 print("\n按任意键可在5秒内保留控制台窗口，否则程序将隐藏控制台...")
                 print("\n程序在托盘栏运行，右键程序图标，最上方第一个就是IP端口信息...")
                 print("\n局域网下的其他设备可在浏览器地址栏里输入该IP端口，访问可视化网页，进行打印和扫描操作...")
@@ -11235,7 +11239,7 @@ if __name__ == '__main__':
         print(f"程序目录: {path_manager.app_dir}")
         print(f"上传目录: {UPLOAD_FOLDER}")
         print(f"配置文件: {CONFIG_FILE}")
-        print(f"日志文件: {LOG_FILE}")
+        print(f"日志文件: {'debug_log.txt / ' + LOG_FILE if VERBOSE_LOG else '正常模式不落盘日志文件'}")
         if hasattr(sys, '_MEIPASS'):
             print(f" 运行模式: PyInstaller打包 (资源目录: {sys._MEIPASS})")
         else:
