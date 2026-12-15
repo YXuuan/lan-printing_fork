@@ -29,6 +29,7 @@ import math
 import io
 import hashlib
 import random
+import re
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 #编码相关
@@ -669,7 +670,7 @@ def clean_old_files(folder=None, expire_seconds=3600):
         scan_cleanup_thread = threading.Thread(target=periodic_scan_cleanup, daemon=True)
         scan_cleanup_thread.start()
         clean_old_files.scan_cleanup_started = True
-        print("扫描文件自动清理功能已启动（30分钟过期）")
+        print("扫描文件自动清理功能已启动（按托盘设置的保留时长，默认%d天）" % get_scan_retention_days())
     
     last_cleanup_time = 0
     cleanup_interval = 300  # 5分钟检查一次，降低频率
@@ -735,56 +736,68 @@ def clean_old_files(folder=None, expire_seconds=3600):
         
         time.sleep(cleanup_interval)
 
-def periodic_scan_cleanup():
-    """定期清理扫描文件 - 30分钟过期策略"""
+# 扫描文件自动清理：保留时长选项（托盘菜单可切换）
+SCAN_RETENTION_OPTIONS = [
+    ('1天', 1), ('3天', 3), ('1周', 7), ('2周', 14),
+    ('1月', 30), ('3月', 90), ('6月', 180), ('1年', 365),
+]
+SCAN_RETENTION_DEFAULT_DAYS = 7  # 默认保留1周
+
+
+def get_scan_retention_days():
+    """从配置读取扫描文件保留天数（默认7天）。"""
+    try:
+        cfg = load_config() or {}
+        v = cfg.get('scan_retention_days', SCAN_RETENTION_DEFAULT_DAYS)
+        v = int(v)
+        return v if v > 0 else SCAN_RETENTION_DEFAULT_DAYS
+    except Exception:
+        return SCAN_RETENTION_DEFAULT_DAYS
+
+
+def set_scan_retention_days(days):
+    """持久化扫描文件保留天数到配置。"""
+    cfg = load_config() or {}
+    cfg['scan_retention_days'] = int(days)
+    save_config(cfg)
+    return int(days)
+
+
+def cleanup_scan_files_by_retention(days=None):
+    """按保留天数清理扫描文件，返回删除数量。供后台线程与托盘手动调用共用。"""
+    if days is None:
+        days = get_scan_retention_days()
+    expire_seconds = int(days) * 86400
     scan_folder = path_manager.get_scan_dir()
-    expire_seconds = 1800  # 30分钟
-    
-    last_cleanup_time = 0
-    cleanup_interval = 300  # 5分钟检查一次
-    
+    deleted = 0
+    if not os.path.exists(scan_folder):
+        return 0
+    try:
+        for fname in os.listdir(scan_folder):
+            fpath = os.path.join(scan_folder, fname)
+            if not os.path.isfile(fpath):
+                continue
+            try:
+                if time.time() - os.path.getmtime(fpath) > expire_seconds:
+                    os.remove(fpath)
+                    deleted += 1
+            except (OSError, FileNotFoundError):
+                continue
+    except Exception as e:
+        print(f"[WARN] 扫描文件清理异常: {e}")
+    if deleted:
+        print(f"[清理] 扫描文件自动清理：按保留{days}天策略删除了 {deleted} 个文件")
+    return deleted
+
+
+def periodic_scan_cleanup():
+    """后台按配置策略定期清理扫描文件（默认每30分钟检查一次）。"""
     while True:
-        current_time = time.time()
-        
-        # 降低检查频率
-        if current_time - last_cleanup_time < cleanup_interval:
-            time.sleep(30)
-            continue
-        
         try:
-            if os.path.exists(scan_folder):
-                files_to_check = []
-                try:
-                    for fname in os.listdir(scan_folder):
-                        fpath = os.path.join(scan_folder, fname)
-                        if os.path.isfile(fpath):
-                            files_to_check.append((fpath, fname))
-                except (OSError, PermissionError) as e:
-                    print(f"⚠️ 扫描文件夹失败: {e}")
-                    time.sleep(60)
-                    continue
-                
-                # 批量检查和删除过期文件（30分钟）
-                deleted_count = 0
-                for fpath, fname in files_to_check:
-                    try:
-                        file_age = current_time - os.path.getmtime(fpath)
-                        if file_age > expire_seconds:  # 30分钟
-                            os.remove(fpath)
-                            deleted_count += 1
-                    except (OSError, FileNotFoundError):
-                        continue
-                    except Exception as e:
-                        print(f"⚠️ 删除扫描文件 {fname} 失败: {e}")
-                
-                if deleted_count > 0:
-                    print(f"扫描文件清理: 删除了 {deleted_count} 个过期文件（30分钟以上）")
-                
-                last_cleanup_time = current_time
+            cleanup_scan_files_by_retention()
         except Exception as e:
             print(f"扫描文件清理异常: {e}")
-        
-        time.sleep(cleanup_interval)
+        time.sleep(1800)  # 每30分钟检查一次
 
 def monitor_service_health():
     """监控服务健康状态，发现异常时自动重启 - 优化性能版本"""
@@ -1196,6 +1209,44 @@ def force_release_wia_device():
         print("WIA设备释放失败")
         return False
 
+def _sanitize_batch_name(raw):
+    """清洗用户输入的批次名称：去路径/非法字符，限制长度。
+
+    留空时返回 ''，由调用方生成默认 scan_YYYYMMDD。
+    """
+    if raw is None:
+        return ''
+    name = str(raw).strip()
+    if not name:
+        return ''
+    # 去掉路径分隔符与 Windows 非法字符
+    for ch in ('/', '\\', ':', '*', '?', '"', '<', '>', '|'):
+        name = name.replace(ch, '_')
+    name = name.strip(' .')
+    return name[:64]
+
+
+def _default_batch_name():
+    """默认批次前缀：scan_YYYYMMDD"""
+    return 'scan_' + datetime.now().strftime('%Y%m%d')
+
+
+def _parse_dpi(value, default=None):
+    try:
+        v = int(value)
+        return v if 50 <= v <= 600 else (default or SCAN_DPI)
+    except Exception:
+        return default or SCAN_DPI
+
+
+def _parse_jpeg_quality(value, default=85):
+    try:
+        v = int(value)
+        return v if 30 <= v <= 100 else default
+    except Exception:
+        return default
+
+
 def _parse_duplex(value):
     """将前端传入的单双面参数解析为布尔值，默认双面。
 
@@ -1259,12 +1310,14 @@ def _inline_compress_scan(filepath, max_bytes=None):
         return ''
 
 
-def _postprocess_scanned_file(filepath, scan_path=None):
+def _postprocess_scanned_file(filepath, scan_path=None, dpi=None, jpeg_quality=None):
     """对单张扫描结果执行：剔除空白页 + 裁剪灰底 + A4 校正。
 
     扫描结果保持原始方向（auto_rotate=False，不做转正/倾斜矫正），
     仅裁剪灰底、剔除空白页并校正为 A4。返回 (是否保留, 说明文本)。
+    dpi/jpeg_quality 由用户在扫描页选择，分别决定 A4 输出像素与 JPEG 品质上限。
     """
+    eff_dpi = dpi or SCAN_DPI
     if filepath and os.path.exists(filepath) and scan_image_utils is None:
         note = _inline_compress_scan(filepath)
         return True, note
@@ -1272,11 +1325,12 @@ def _postprocess_scanned_file(filepath, scan_path=None):
         return True, ''
     try:
         res = scan_image_utils.process_scan_image(
-            filepath, dpi=SCAN_DPI,
+            filepath, dpi=eff_dpi,
             compress_jpeg=True,
             jpeg_max_bytes=SCAN_JPEG_MAX_BYTES,
             auto_rotate=False,   # 保持原始方向，不做自动转正/倾斜矫正
-            auto_landscape=True)  # 按原始宽高比决定 A4 横竖版
+            auto_landscape=True,  # 按原始宽高比决定 A4 横竖版
+            jpeg_quality=jpeg_quality)
         if res.get('blank') and res.get('success') is False:
             # 空白页且未写出：删除原文件
             try:
@@ -1544,7 +1598,8 @@ def _image_fingerprint(filepath):
 
 
 def _transfer_wia_images(item, duplex, feeder_selected, scan_path,
-                         scan_format, dpi, timestamp, page_callback=None):
+                         scan_format, dpi, timestamp, page_callback=None,
+                         batch_name=None):
     """执行一次或多次 WIA Transfer，返回保存后的文件路径列表。
 
     双面扫描不依赖驱动是否暴露送纸器属性：部分一体机（如 HP M3260）在
@@ -1616,10 +1671,10 @@ def _transfer_wia_images(item, duplex, feeder_selected, scan_path,
                        reason='Transfer返回None', error='image is None')
             break
 
-        if multi_page:
-            filename = f"scan_{timestamp}_{page_index:03d}.{ext}"
-        else:
-            filename = f"scan_{timestamp}.{ext}"
+        # 文件名统一为「批次名_序号」：默认 scan_YYYYMMDD_001，
+        # 自定义批次名如「合同」则 合同_001。单页也带序号，便于分组批量下载。
+        prefix = batch_name or ('scan_' + str(timestamp).split('_')[0])
+        filename = f"{prefix}_{page_index:03d}.{ext}"
         filepath = os.path.join(scan_path, filename)
         image.SaveFile(filepath)
 
@@ -1680,11 +1735,11 @@ def _transfer_wia_images(item, duplex, feeder_selected, scan_path,
     return saved_paths
 
 
-def _postprocess_scanned_files(filepaths, scan_path=None):
+def _postprocess_scanned_files(filepaths, scan_path=None, dpi=None, jpeg_quality=None):
     """批量执行扫描后处理，返回 (保留文件列表, 说明文本)。"""
     kept, notes = [], []
     for path in filepaths or []:
-        keep, note = _postprocess_scanned_file(path, scan_path)
+        keep, note = _postprocess_scanned_file(path, scan_path, dpi=dpi, jpeg_quality=jpeg_quality)
         if keep:
             kept.append(path)
         if note:
@@ -1708,7 +1763,8 @@ def _scan_success_message(paths, note=''):
 
 
 def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT, scan_path=None,
-                      duplex=None, dpi=None, task_id=None, page_callback=None, scheme='auto'):
+                      duplex=None, dpi=None, task_id=None, page_callback=None, scheme='auto',
+                      batch_name=None, jpeg_quality=None):
     """扫描功能 - 全程静默扫描，不打开任何窗口或文件夹。
 
     duplex: True=双面(默认)，False=单面
@@ -1729,6 +1785,10 @@ def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT,
         duplex = SCAN_DUPLEX_DEFAULT
     if dpi is None:
         dpi = SCAN_DPI
+    if not batch_name:
+        batch_name = _default_batch_name()
+    if jpeg_quality is None:
+        jpeg_quality = 85
     # 扫描方案开关：auto 保持原有"WIA→重试→scanimage/VBS"顺序兜底
     scheme = (scheme or 'auto').lower()
     _scheme_map = {
@@ -1890,7 +1950,8 @@ def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT,
                                 result_path = _transfer_wia_images(
                                     scanner_item, duplex, feeder_selected,
                                     scan_path, scan_format, dpi, timestamp,
-                                    page_callback=page_callback)
+                                    page_callback=page_callback,
+                                    batch_name=batch_name)
                             except Exception as _transfer_exc:
                                 # 部分驱动（如 M3260）不接受 Pages=2，Transfer 会抛
                                 # E_INVALIDARG(0x80070057)。降级：把 Pages 设回 1，
@@ -1932,7 +1993,8 @@ def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT,
                                     result_path = _transfer_wia_images(
                                         scanner_item, False, feeder_selected,
                                         scan_path, scan_format, dpi, timestamp,
-                                        page_callback=page_callback)
+                                        page_callback=page_callback,
+                                        batch_name=batch_name)
                                 else:
                                     raise
 
@@ -2001,7 +2063,7 @@ def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT,
                     kept_paths = [p for p in paths if p and os.path.exists(p)]
                     note = ''
                 else:
-                    kept_paths, note = _postprocess_scanned_files(paths, scan_path)
+                    kept_paths, note = _postprocess_scanned_files(paths, scan_path, dpi=dpi, jpeg_quality=jpeg_quality)
                 if not kept_paths:
                     return True, '空白页，已自动剔除'
                 for kept_path in kept_paths:
@@ -2033,7 +2095,7 @@ def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT,
                     kept_paths = [p for p in paths if p and os.path.exists(p)]
                     note = ''
                 else:
-                    kept_paths, note = _postprocess_scanned_files(paths, scan_path)
+                    kept_paths, note = _postprocess_scanned_files(paths, scan_path, dpi=dpi, jpeg_quality=jpeg_quality)
                 if not kept_paths:
                     return True, '空白页，已自动剔除'
                 for kept_path in kept_paths:
@@ -2077,7 +2139,8 @@ def start_scan_silent(scanner_id, scanner_name, scan_format=SCAN_FORMAT_DEFAULT,
                                           creationflags=subprocess.CREATE_NO_WINDOW,
                                           timeout=60)
                     if result.returncode == 0 and os.path.exists(scan_filepath):
-                        keep, note = _postprocess_scanned_file(scan_filepath, scan_path)
+                        keep, note = _postprocess_scanned_file(scan_filepath, scan_path,
+                                                               dpi=dpi, jpeg_quality=jpeg_quality)
                         if not keep:
                             return True, '空白页，已自动剔除'
                         print(f"scanimage扫描成功: {scan_filename}")
@@ -2304,7 +2367,7 @@ WScript.Quit 0
                     if os.path.exists(p) and os.path.getsize(p) > 0
                 ]
                 if generated:
-                    kept_paths, note = _postprocess_scanned_files(generated, scan_path)
+                    kept_paths, note = _postprocess_scanned_files(generated, scan_path, dpi=dpi, jpeg_quality=jpeg_quality)
                     if not kept_paths:
                         return True, '空白页，已自动剔除'
                     for kept_path in kept_paths:
@@ -3113,6 +3176,9 @@ def api_scan_async():
         scan_format = data.get('format', SCAN_FORMAT_DEFAULT).upper()
         duplex = _parse_duplex(data.get('duplex', 'double'))
         scheme = data.get('scheme', 'auto') or 'auto'
+        dpi_value = _parse_dpi(data.get('dpi'), SCAN_DPI)
+        jpeg_quality = _parse_jpeg_quality(data.get('jpeg_quality'), 85)
+        batch_name = _sanitize_batch_name(data.get('batch_name')) or _default_batch_name()
         client_ip = get_client_ip()
 
         if DEVICE_STATUS.get('is_scanning'):
@@ -3121,7 +3187,8 @@ def api_scan_async():
 
         task_id = datetime.now().strftime('%Y%m%d%H%M%S%f') + '_' + str(random.randint(100, 999))
         _scan_task_init(task_id, SCAN_DUPLEX_MAX_PAGES if duplex else 1)
-        _scan_task_update(task_id, client=client_ip, scanner=scanner_name)
+        _scan_task_update(task_id, client=client_ip, scanner=scanner_name,
+                          batch=batch_name, dpi=dpi_value, jpeg_quality=jpeg_quality)
 
         # 后处理线程池：Transfer 循环只管一张接一张采集，后处理在独立线程并行执行。
         # 这样消除"每扫完一页等后处理完才扫下一页"的停顿（Windows 扫描仪原生连续进纸）。
@@ -3132,7 +3199,9 @@ def api_scan_async():
             """后台线程：对单页做后处理，完成后更新任务进度（前端实时可见）。"""
             filename = os.path.basename(filepath)
             try:
-                keep, note = _postprocess_scanned_file(filepath, path_manager.get_scan_dir())
+                keep, note = _postprocess_scanned_file(
+                    filepath, path_manager.get_scan_dir(),
+                    dpi=dpi_value, jpeg_quality=jpeg_quality)
                 size = os.path.getsize(filepath) if os.path.exists(filepath) else 0
                 if not keep or not os.path.exists(filepath):
                     _scan_task_add_page(task_id, page_index, filename, 0,
@@ -3170,8 +3239,9 @@ def api_scan_async():
                            reason='异步扫描线程启动')
                 ok, message = start_scan_silent(
                     scanner_id, scanner_name, scan_format,
-                    duplex=duplex, task_id=task_id, page_callback=_page_cb,
-                    scheme=scheme)
+                    duplex=duplex, dpi=dpi_value, batch_name=batch_name,
+                    jpeg_quality=jpeg_quality,
+                    task_id=task_id, page_callback=_page_cb, scheme=scheme)
                 # 等待所有后台后处理完成，再标记整体完成（前端此时已逐页可见）
                 for fut in pending:
                     try:
@@ -3278,6 +3348,9 @@ def api_trigger_scan():
         scan_format = data.get('format', SCAN_FORMAT_DEFAULT).upper()
         duplex = _parse_duplex(data.get('duplex', 'double'))
         scheme = data.get('scheme', 'auto') or 'auto'
+        dpi_value = _parse_dpi(data.get('dpi'), SCAN_DPI)
+        jpeg_quality = _parse_jpeg_quality(data.get('jpeg_quality'), 85)
+        batch_name = _sanitize_batch_name(data.get('batch_name')) or _default_batch_name()
 
         # 获取客户端IP（支持内网穿透的代理转发）
         client_ip = request.headers.get('X-Forwarded-For', '').split(',')[0].strip() or request.remote_addr
@@ -3310,8 +3383,10 @@ def api_trigger_scan():
 
         try:
             # 执行扫描
-            ok, message = start_scan_silent(scanner_id, scanner_name, scan_format, duplex=duplex, scheme=scheme)
-            
+            ok, message = start_scan_silent(
+                scanner_id, scanner_name, scan_format, duplex=duplex, scheme=scheme,
+                dpi=dpi_value, batch_name=batch_name, jpeg_quality=jpeg_quality)
+
             # 计算扫描耗时
             scan_time = int(time.time() - DEVICE_STATUS['scan_start_time'])
             
@@ -4169,7 +4244,6 @@ HTML = '''
                             <select name="format" class="form-select" id="formatSelect" spellcheck="false">
                                 <option value="JPEG" selected>JPEG（默认，自动压缩）</option>
                                 <option value="PNG">PNG（无损，文件较大）</option>
-
                             </select>
                         </div>
                         <div class="col-md-3">
@@ -4179,6 +4253,8 @@ HTML = '''
                                 <option value="single">单面扫描</option>
                             </select>
                         </div>
+                    </div>
+                    <div class="row g-3 mt-1">
                         <div class="col-md-3">
                             <label class="form-label">扫描方案</label>
                             <select name="scheme" class="form-select" id="scanSchemeSelect" spellcheck="false">
@@ -4187,6 +4263,29 @@ HTML = '''
                                 <option value="vbs">VBS 兼容（老设备/换电脑）</option>
                                 <option value="scanimage">scanimage（SANE/Linux）</option>
                             </select>
+                        </div>
+                        <div class="col-md-2">
+                            <label class="form-label">DPI</label>
+                            <select name="dpi" class="form-select" id="scanDpiSelect" spellcheck="false">
+                                <option value="100">100（快速）</option>
+                                <option value="150" selected>150（默认）</option>
+                                <option value="200">200（清晰）</option>
+                                <option value="300">300（高精度）</option>
+                            </select>
+                        </div>
+                        <div class="col-md-2">
+                            <label class="form-label">JPEG品质</label>
+                            <select name="jpeg_quality" class="form-select" id="scanJpegQualitySelect" spellcheck="false">
+                                <option value="60">60（文件最小）</option>
+                                <option value="75">75（推荐）</option>
+                                <option value="85" selected>85（默认，较清晰）</option>
+                                <option value="95">95（最清晰）</option>
+                            </select>
+                        </div>
+                        <div class="col-md-5">
+                            <label class="form-label">批次名称 <small class="text-muted">（留空自动生成 日期_时间）</small></label>
+                            <input type="text" name="batch_name" class="form-control" id="scanBatchNameInput"
+                                   placeholder="例如：合同（留空则 scan_日期_时间）" spellcheck="false" maxlength="64">
                         </div>
                     </form>
 
@@ -4230,7 +4329,7 @@ HTML = '''
                             <li><strong>自动设置:</strong> 默认150 DPI彩色扫描，双面ADF自动采集正反面</li>
                             <li><strong>自动处理:</strong> 自动识别页面方向转正、矫正倾斜、裁剪灰底并校正为A4比例</li>
                             <li><strong>自动保存:</strong> 扫描完成的文件会保存在【扫描文件】区域，支持预览、下载、打印、批量下载和删除</li>
-                            <li><strong>自动删除:</strong> 扫描文件超过30分钟会自动删除，避免占用磁盘空间</li>
+                            <li><strong>自动清理:</strong> 在托盘图标右键菜单「扫描文件清理」中设置保留时长（默认1周），后台按策略自动清理</li>
                             <li><strong>兼容性:</strong> 兼容大多数品牌的扫描仪，如Canon、HP、Epson等</li>
                         </ul>
                         </div>
@@ -4837,12 +4936,18 @@ function performScan() {
     scanButton.innerHTML = ' 扫描中... 请勿关闭';
 
     const schemeSelect = document.getElementById('scanSchemeSelect');
+    const dpiSelect = document.getElementById('scanDpiSelect');
+    const qualitySelect = document.getElementById('scanJpegQualitySelect');
+    const batchInput = document.getElementById('scanBatchNameInput');
     const requestData = {
         scanner_id: scannerSelect.value,
         scanner_name: scannerSelect.options[scannerSelect.selectedIndex].text,
         format: formatSelect.value,
         duplex: duplexSelect ? duplexSelect.value : 'double',
-        scheme: schemeSelect ? schemeSelect.value : 'auto'
+        scheme: schemeSelect ? schemeSelect.value : 'auto',
+        dpi: dpiSelect ? dpiSelect.value : '150',
+        jpeg_quality: qualitySelect ? qualitySelect.value : '85',
+        batch_name: batchInput ? batchInput.value.trim() : ''
     };
 
     fetch('/api/scan/async', {
@@ -4853,9 +4958,13 @@ function performScan() {
     .then(response => response.json())
     .then(data => {
         if (data.status !== 'success' || !data.task_id) {
-            showAlert('danger', ` 扫描启动失败: ${data.error || '未知错误'}`);
+            scanButton.innerHTML = ` 扫描启动失败：${data.error || '未知错误'}`;
+            scanButton.className = 'btn btn-danger w-100';
             scanButton.disabled = false;
-            scanButton.innerHTML = ' 开始扫描';
+            setTimeout(() => {
+                scanButton.innerHTML = ' 开始扫描';
+                scanButton.className = 'btn btn-primary w-100';
+            }, 5000);
             return;
         }
         // 启动成功，开始轮询进度
@@ -4863,39 +4972,43 @@ function performScan() {
     })
     .catch(error => {
         console.error('扫描请求失败:', error);
-        showAlert('danger', ` 扫描请求失败: ${error.message || error}`);
+        scanButton.innerHTML = ` 扫描请求失败：${error.message || error}`;
+        scanButton.className = 'btn btn-danger w-100';
         scanButton.disabled = false;
-        scanButton.innerHTML = ' 开始扫描';
+        setTimeout(() => {
+            scanButton.innerHTML = ' 开始扫描';
+            scanButton.className = 'btn btn-primary w-100';
+        }, 5000);
     });
 }
 
 // 轮询异步扫描进度：每页完成即时刷新列表，保留错误与整体完成状态
 function pollScanProgress(taskId, scanButton) {
+    // 所有进度与结果都只在按钮上显示，不使用弹窗提示
     const statusArea = document.getElementById('scanStatusArea');
-    const successAlert = document.getElementById('scanSuccessAlert');
-    const successMessage = document.getElementById('scanSuccessMessage');
-    const errorAlert = document.getElementById('scanErrorAlert');
-    const errorMessage = document.getElementById('scanErrorMessage');
+    if (statusArea) statusArea.style.display = 'none';
     let lastPagesDone = -1;
     let pollCount = 0;
 
-    function render(info) {
-        if (!statusArea) return;
-        const done = info.pages_done || 0;
-        const total = info.pages_total || 0;
-        statusArea.style.display = 'block';
-        if (info.status === 'running') {
-            if (errorAlert) errorAlert.style.display = 'none';
-            if (successAlert) {
-                successAlert.style.display = 'block';
-                successAlert.className = 'alert alert-info';
-                const names = (info.pages || []).map(p => p.filename).join('、');
-                successMessage.innerHTML =
-                    `<strong>扫描进行中...</strong> 已处理 ${done} 页${total ? ' / 预计 ' + total + ' 页' : ''}` +
-                    (names ? `<br><small>已生成：${names}</small>` : '');
+    function setBtn(text, kind) {
+        scanButton.innerHTML = text;
+        scanButton.className = 'btn w-100';
+        if (kind === 'ok') scanButton.classList.add('btn-success');
+        else if (kind === 'err') scanButton.classList.add('btn-danger');
+        else scanButton.classList.add('btn-primary');
+    }
+
+    function finish(text, kind) {
+        if (typeof refreshScannedFiles === 'function') refreshScannedFiles();
+        setBtn(text, kind);
+        scanButton.disabled = false;  // 结束即恢复可点击
+        // 保留结果文字一段时间，之后恢复默认标签
+        setTimeout(() => {
+            if (!scanButton.disabled) {
+                scanButton.innerHTML = ' 开始扫描';
+                setBtn(' 开始扫描', 'primary');
             }
-            scanButton.innerHTML = ` 扫描中 ${done} 页...`;
-        }
+        }, 5000);
     }
 
     function poll() {
@@ -4903,54 +5016,40 @@ function pollScanProgress(taskId, scanButton) {
         .then(r => r.json())
         .then(info => {
             if (!info.success) {
-                showAlert('danger', ` 进度查询失败: ${info.error || ''}`);
+                setBtn(' 进度查询失败: ' + (info.error || '未知错误'), 'err');
+                scanButton.disabled = false;
                 return;
             }
-            render(info);
-            // 每有新页完成，立即刷新扫描文件列表（实时展示）
-            if (info.pages_done > lastPagesDone) {
-                lastPagesDone = info.pages_done;
-                if (typeof refreshScannedFiles === 'function') refreshScannedFiles();
-            }
-            if (info.status === 'done' || info.status === 'error') {
-                // 整体完成：显示最终状态
-                if (statusArea) statusArea.style.display = 'block';
-                if (info.status === 'done') {
-                    if (errorAlert) errorAlert.style.display = 'none';
-                    if (successAlert) {
-                        successAlert.style.display = 'block';
-                        successAlert.className = 'alert alert-success';
-                        successMessage.innerHTML =
-                            `<strong>扫描完成</strong> 共处理 ${info.pages_done} 页` +
-                            (info.message ? `<br>${info.message}` : '');
-                    }
-                    showAlert('success', ` 扫描完成，共 ${info.pages_done} 页`);
-                } else {
-                    if (successAlert) successAlert.style.display = 'none';
-                    if (errorAlert) {
-                        errorAlert.style.display = 'block';
-                        errorMessage.textContent = info.error || info.message || '扫描失败';
-                    }
-                    showAlert('danger', ` 扫描失败: ${info.error || info.message || ''}`);
+            const done = info.pages_done || 0;
+            const captured = info.captured || 0;
+            if (info.status === 'running') {
+                setBtn(` 扫描中 ${done} 页（已采集 ${captured}）...`, 'primary');
+                if (info.pages_done > lastPagesDone) {
+                    lastPagesDone = info.pages_done;
+                    if (typeof refreshScannedFiles === 'function') refreshScannedFiles();
                 }
-                if (typeof refreshScannedFiles === 'function') refreshScannedFiles();
-                scanButton.disabled = false;
-                scanButton.innerHTML = ' 开始扫描';
-                return;  // 结束轮询
+            } else if (info.status === 'done') {
+                finish(` 扫描完成，共扫描 ${done} 张`, 'ok');
+                return;
+            } else if (info.status === 'error') {
+                const err = info.error || info.message || '扫描失败';
+                finish(` 扫描失败：${err}`, 'err');
+                return;
+            } else {
+                finish(' 扫描已取消', 'err');
+                return;
             }
             pollCount++;
-            // 兜底：最多轮询 10 分钟，防止无限轮询
             if (pollCount > 600) {
-                showAlert('warning', ' 扫描进度查询超时，请手动刷新列表');
-                scanButton.disabled = false;
-                scanButton.innerHTML = ' 开始扫描';
+                finish(' 扫描进度查询超时，请刷新页面重试', 'err');
                 return;
             }
             setTimeout(poll, 600);
         })
         .catch(err => {
             console.error('进度查询异常:', err);
-            setTimeout(poll, 1200);  // 网络抖动不中断轮询
+            setBtn(' 连接中断，重试中...', 'primary');
+            setTimeout(poll, 1200);
         });
     }
     poll();
@@ -5531,12 +5630,12 @@ function refreshScannedFiles() {
         });
 }
 
-// 显示扫描文件列表
+// 显示扫描文件列表（按批次成组，每组独立全选 + 批量下载）
 function displayScannedFiles(files) {
     const filesList = document.getElementById('scannedFilesList');
-    
+
     if (!files || files.length === 0) {
-        filesList.innerHTML = 
+        filesList.innerHTML =
             `<div class="text-center text-muted py-4">
                 <i class="bi bi-folder2-open" style="font-size: 2em;"></i>
                 <p class="mt-2">暂无扫描文件</p>
@@ -5544,80 +5643,109 @@ function displayScannedFiles(files) {
             </div>`;
         return;
     }
-    
-    let html = `
-        <div class="mb-3 d-flex justify-content-between align-items-center flex-wrap">
-            <span class="text-muted">共 ${files.length} 个扫描文件</span>
-            <div class="btn-group btn-group-sm">
-                <button type="button" class="btn btn-outline-secondary" onclick="toggleAllScannedFiles()">全选/取消</button>
-                <button type="button" class="btn btn-success" onclick="batchDownloadScannedFiles()">批量下载 (ZIP)</button>
-            </div>
-        </div>
-        <div class="table-responsive">
-            <table class="table table-hover">
-                <thead class="table-light">
-                    <tr>
-                        <th>选择</th>
-                        <th>文件名</th>
-                        <th>类型</th>
-                        <th>大小</th>
-                        <th>创建时间</th>
-                        <th>操作</th>
-                    </tr>
-                </thead>
-                <tbody>
-    `;
-    
-    files.forEach(file => {
-        const typeIcon = getFileTypeIcon(file.type, file.extension);
-        const canPreview = file.type === 'image';
-        
-        html += `
-            <tr>
-                <td>
-                    <input type="checkbox" class="scan-file-checkbox" value="${file.filename}" aria-label="选择 ${file.filename}">
-                </td>
-                <td>
-                    ${typeIcon} 
-                    ${canPreview ? 
-                        `<a href="#" onclick="previewScannedFile('${file.filename}')" class="text-decoration-none">${file.filename}</a>` :
-                        file.filename
-                    }
-                </td>
-                <td>
-                    <span class="badge bg-secondary">${file.extension.toUpperCase()}</span>
-                </td>
-                <td class="text-muted">${file.size_str}</td>
-                <td class="text-muted">${file.created}</td>
-                <td>
-                    <div class="btn-group btn-group-sm">
-                        ${canPreview ? 
-                            `<button class="btn btn-outline-info" onclick="previewScannedFile('${file.filename}')" title="预览">
-                                预览
-                            </button>` : ''
-                        }
-                        <button class="btn btn-outline-success" onclick="downloadScannedFile('${file.filename}')" title="下载">
-                            下载
-                        </button>
-                        <button class="btn btn-outline-primary" onclick="printScannedFile('${file.filename}')" title="打印">
-                            打印
-                        </button>
-                        <button class="btn btn-outline-danger" onclick="deleteScannedFile('${file.filename}')" title="删除">
-                            删除
-                        </button>
-                    </div>
-                </td>
-            </tr>
-        `;
+
+    // 按 batch 字段分组，保持文件列表中的顺序
+    const groups = {};
+    files.forEach(f => {
+        const key = f.batch || '其它';
+        if (!groups[key]) groups[key] = [];
+        groups[key].push(f);
     });
-    
+    const keys = Object.keys(groups);
+    let html = `<div class="mb-3 text-muted">共 ${files.length} 个扫描文件，${keys.length} 个批次</div>`;
+
+    keys.forEach((batch, gi) => {
+        const items = groups[batch];
+        const gid = 'batch_' + gi;
+        html += `
+            <div class="card mb-3">
+                <div class="card-header d-flex justify-content-between align-items-center flex-wrap">
+                    <span><i class="bi bi-folder2-open"></i> <strong>${batch}</strong>
+                        <span class="badge bg-secondary ms-2">${items.length} 张</span></span>
+                    <div class="btn-group btn-group-sm">
+                        <button type="button" class="btn btn-outline-secondary" onclick="toggleBatchFiles('${gid}')">全选/取消</button>
+                        <button type="button" class="btn btn-success" onclick="downloadBatchFiles('${escapeAttr(batch)}')">下载本批 (ZIP)</button>
+                    </div>
+                </div>
+                <div class="table-responsive">
+                    <table class="table table-hover mb-0">
+                        <thead class="table-light">
+                            <tr><th>选择</th><th>文件名</th><th>类型</th><th>大小</th><th>创建时间</th><th>操作</th></tr>
+                        </thead>
+                        <tbody>
+        `;
+        items.forEach(file => {
+            const typeIcon = getFileTypeIcon(file.type, file.extension);
+            const canPreview = file.type === 'image';
+            const fn = escapeAttr(file.filename);
+            html += `
+                <tr>
+                    <td><input type="checkbox" class="scan-file-checkbox ${gid}" value="${fn}" data-batch="${escapeAttr(batch)}" aria-label="选择 ${fn}"></td>
+                    <td>${typeIcon} ${canPreview ?
+                        `<a href="#" onclick="previewScannedFile('${fn}')" class="text-decoration-none">${fn}</a>` : fn}</td>
+                    <td><span class="badge bg-secondary">${file.extension.toUpperCase()}</span></td>
+                    <td class="text-muted">${file.size_str}</td>
+                    <td class="text-muted">${file.created}</td>
+                    <td>
+                        <div class="btn-group btn-group-sm">
+                            ${canPreview ? `<button class="btn btn-outline-info" onclick="previewScannedFile('${fn}')">预览</button>` : ''}
+                            <button class="btn btn-outline-success" onclick="downloadScannedFile('${fn}')">下载</button>
+                            <button class="btn btn-outline-primary" onclick="printScannedFile('${fn}')">打印</button>
+                            <button class="btn btn-outline-danger" onclick="deleteScannedFile('${fn}')">删除</button>
+                        </div>
+                    </td>
+                </tr>
+            `;
+        });
+        html += `</tbody></table></div></div>`;
+    });
+
+    // 全局：跨批次勾选打包
     html += `
-                </tbody>
-            </table>
+        <div class="mb-3 d-flex justify-content-between align-items-center flex-wrap">
+            <span class="text-muted small">勾选多个文件可跨批次打包下载</span>
+            <button type="button" class="btn btn-success" onclick="batchDownloadScannedFiles()">批量下载选中 (ZIP)</button>
         </div>
     `;
-    
     filesList.innerHTML = html;
+}
+
+// HTML属性转义（不含正则字面量，避免Python字符串反斜杠问题）
+function escapeAttr(s) {
+    return String(s == null ? '' : s).split('&').join('&amp;').split('"').join('&quot;').split('<').join('&lt;').split('>').join('&gt;');
+}
+
+// 全选/取消某个批次
+function toggleBatchFiles(gid) {
+    const boxes = document.querySelectorAll('.' + gid);
+    if (!boxes.length) return;
+    let allChecked = true;
+    for (let i = 0; i < boxes.length; i++) { if (!boxes[i].checked) { allChecked = false; break; } }
+    for (let i = 0; i < boxes.length; i++) { boxes[i].checked = !allChecked; }
+}
+
+// 下载某个批次的全部文件
+function downloadBatchFiles(batch) {
+    const boxes = document.querySelectorAll('.scan-file-checkbox[data-batch="' + batch + '"]');
+    const files = [];
+    for (let i = 0; i < boxes.length; i++) { files.push(boxes[i].value); }
+    if (!files.length) { showAlert('warning', '该批次没有可下载的文件'); return; }
+    fetch('/api/scanned_files/batch/download', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ files: files })
+    })
+    .then(r => { if (!r.ok) return r.json().then(d => { throw new Error(d.error || '下载失败'); }); return r.blob(); })
+    .then(blob => {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = '批次_' + batch + '.zip';
+        document.body.appendChild(a); a.click(); document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+        showAlert('success', ' 批次下载完成');
+    })
+    .catch(e => showAlert('danger', ' 下载失败: ' + (e.message || e)));
 }
 
 // 获取文件类型图标
@@ -6036,6 +6164,24 @@ def log_scan(scanner_name, scan_format, client_info, message):
     except Exception as e:
         print(f"记录扫描日志失败: {e}")
 
+def _file_batch_name(filename):
+    """从文件名推断批次名，用于「扫描文件管理」按批次成组。
+
+    新格式：合同_001.jpg / scan_20261215_001.jpg -> batch=合同 / scan_20261215
+    旧格式：scan_20261215_191806_266_001.jpg -> batch=scan_20261215（按日期归组）
+    """
+    base = os.path.splitext(filename)[0]
+    # 旧格式优先：scan_YYYYMMDD_HHMMSS_mmm_001 -> scan_YYYYMMDD
+    m2 = re.match(r'^(scan_\d{8})_\d{6}_\d+_\d+$', base)
+    if m2:
+        return m2.group(1)
+    # 新格式：末尾 _数字 去掉即为批次名（合同_001 / scan_20261215_001）
+    m = re.match(r'^(.*)_\d+$', base)
+    if m:
+        return m.group(1)
+    return base
+
+
 def get_scanned_files():
     """获取扫描文件列表"""
     files = []
@@ -6074,7 +6220,8 @@ def get_scanned_files():
                         'size_str': format_file_size(file_size),
                         'created': created_time.strftime('%Y-%m-%d %H:%M:%S'),
                         'type': file_type,
-                        'extension': file_ext
+                        'extension': file_ext,
+                        'batch': _file_batch_name(filename)
                     })
                     
                 except Exception as e:
@@ -10619,6 +10766,43 @@ def on_clean_logs(icon, item):
     except Exception as e:
         print(f"手动清理日志失败: {e}")
 
+def _tray_notify(icon, title, message):
+    """托盘气泡通知，失败时静默（部分环境不支持）。"""
+    try:
+        icon.notify(message, title=title)
+    except Exception:
+        pass
+
+
+def on_set_scan_retention(icon, item, days=None):
+    """托盘：设置扫描文件保留时长策略。"""
+    if days is None:
+        return
+    try:
+        set_scan_retention_days(days)
+        _tray_notify(icon, '扫描文件清理', '已设置保留最近 %d 天的扫描文件，后台将自动清理' % days)
+        print(f"[设置] 扫描文件保留时长设为 {days} 天")
+    except Exception as e:
+        _tray_notify(icon, '设置失败', str(e))
+
+
+def is_scan_retention_checked(days):
+    """托盘菜单：当前保留时长是否选中（用于勾选标记）。"""
+    def _check(item):
+        return get_scan_retention_days() == days
+    return _check
+
+
+def on_cleanup_scan_now(icon, item):
+    """托盘：立即按当前策略清理一次扫描文件。"""
+    try:
+        days = get_scan_retention_days()
+        n = cleanup_scan_files_by_retention(days)
+        _tray_notify(icon, '扫描文件清理', '已清理 %d 个超过 %d 天的文件' % (n, days))
+    except Exception as e:
+        _tray_notify(icon, '清理失败', str(e))
+
+
 def on_view_log_info(icon, item):
     """查看日志信息"""
     try:
@@ -10726,6 +10910,16 @@ def build_menu(icon):
         pystray.MenuItem('日志管理', pystray.Menu(
             pystray.MenuItem('查看日志信息', on_view_log_info),
             pystray.MenuItem('清理日志', on_clean_logs),
+        )),
+        pystray.MenuItem('扫描文件清理', pystray.Menu(
+            pystray.MenuItem('保留时长', None, enabled=False),
+            *[pystray.MenuItem(
+                label,
+                (lambda icon, item, d=d: on_set_scan_retention(icon, item, d)),
+                checked=is_scan_retention_checked(days))
+              for label, days in SCAN_RETENTION_OPTIONS],
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem('立即清理一次', on_cleanup_scan_now),
         )),
         pystray.MenuItem('开机自启：' + ('已开启' if autostart else '未开启'), on_toggle_autostart),
         pystray.Menu.SEPARATOR,
