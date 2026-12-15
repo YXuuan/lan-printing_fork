@@ -43,6 +43,8 @@
 
 > debug exe 直接双击运行不会输出详细日志；需通过 `start_debug_XX位.bat` 设置环境变量 `LAN_PRINT_DEBUG=1` 后再启动。
 
+**debug 日志去哪了**：开启 debug 后，详细日志会同时显示在控制台黑窗口，并写入 **`debug_log.txt`**（位于 exe 所在目录，即程序根目录，与 `print_log.txt` 操作日志相互独立）。每次启动会写入一段"DEBUG 会话开始"分隔标记。若程序目录不可写，则退回到脚本/exe 同目录或当前工作目录。
+
 ## 源码运行
 
 需要 Python 3.7 环境及依赖（Flask、Pillow、pywin32、comtypes、WMI、pystray、pdf2image、requests、pysnmp 等）：
