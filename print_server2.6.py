@@ -165,6 +165,34 @@ def _read_feeder_status(device, item):
     return None, 'UNAVAILABLE'
 
 
+def _classify_wia_error(exc):
+    """按异常文本与 WIA 错误码分类 Transfer 失败原因（仅用于日志）。
+
+    返回 (类别标识, 是否异常终止)。区分"无纸正常结束"与"卡纸/需要人工干预"，
+    后者意味着扫描仪内可能仍有纸张未处理完，需显式告警。
+    """
+    text = str(exc)
+    low = text.lower()
+    # WIA 卡纸错误码 0x800A03C4 附近：日志实测 -2145320958 = 0x800A03C2
+    codes = ''
+    try:
+        codes = ' '.join(str(x) for x in exc.args if isinstance(x, (int,)))
+        if exc.args and isinstance(exc.args[2], (tuple, list)):
+            codes += ' ' + ' '.join(str(x) for x in exc.args[2] if isinstance(x, int))
+    except Exception:
+        pass
+    jam_words = ('卡纸', '卡住', 'jam', 'multifeed', 'multiple feed', '多页进纸',
+                 '100300', '-2145320958', '-21453203')
+    empty_words = ('无纸', '没有纸', '空', 'no paper', 'no document', 'empty',
+                   'not ready', '送纸机中无', 'feeder is empty', 'no more pages',
+                   'no more page', '无更多页面')
+    if any(w in text or w in low or w in codes for w in jam_words):
+        return 'PAPER_JAM', True
+    if any(w in text or w in low for w in empty_words):
+        return 'NO_PAPER', False
+    return 'OTHER_ERROR', True
+
+
 def scan_event(event, page=None, pages_done=None, pages_total=None,
                feeder=None, reason=None, **context):
     """扫描流程结构化调试日志。仅 VERBOSE_LOG 开启时输出。
@@ -1551,16 +1579,26 @@ def _transfer_wia_images(item, duplex, feeder_selected, scan_path,
         try:
             image = item.Transfer()
         except Exception as exc:
-            # 关键：区分"无纸正常结束"与其他异常；并记录结束瞬间的剩余纸状态
+            # 关键：区分"无纸正常结束"与"卡纸/异常终止"；记录结束瞬间剩余纸状态
             feeder_end = _read_feeder_status(None, item)
+            err_kind, is_abnormal = _classify_wia_error(exc)
             if not saved_paths:
                 scan_event('TRANSFER_ERROR', page=page_index, pages_done=0,
                            feeder=feeder_end, session=session_id,
-                           reason='首页即失败', error=str(exc))
+                           reason='首页即失败(%s)' % err_kind, error=str(exc))
                 raise
-            scan_event('TRANSFER_END', page=page_index, pages_done=len(saved_paths),
+            event_name = 'TRANSFER_ABNORMAL' if is_abnormal else 'TRANSFER_END'
+            if err_kind == 'PAPER_JAM':
+                reason_text = ('卡纸！扫描仪内可能仍有纸张未处理完（已取%d页）'
+                               % len(saved_paths))
+            elif err_kind == 'NO_PAPER':
+                reason_text = '无纸，正常结束（已取%d页）' % len(saved_paths)
+            else:
+                reason_text = 'Transfer异常终止(%s)，可能仍有纸张（已取%d页）' % (
+                    err_kind, len(saved_paths))
+            scan_event(event_name, page=page_index, pages_done=len(saved_paths),
                        pages_total=max_pages, feeder=feeder_end, session=session_id,
-                       reason='Transfer异常(通常为无纸或已取完)', error=str(exc))
+                       reason=reason_text, error=str(exc))
             debug_log(f"WIA传输结束，第{page_index}页无更多页面: {exc}")
             break
         if image is None:
@@ -5719,6 +5757,20 @@ def is_physical_printer(printer_name):
     
     return True
  
+def get_client_ip():
+    """获取当前请求客户端IP（支持内网穿透的 X-Forwarded-For）。
+
+    仅用于日志与扫描任务进度记录，不做任何文件隔离。
+    """
+    try:
+        forwarded = request.headers.get('X-Forwarded-For', '')
+        if forwarded:
+            return forwarded.split(',')[0].strip() or (request.remote_addr or '未知IP')
+        return request.remote_addr or '未知IP'
+    except Exception:
+        return '未知IP'
+
+
 def get_client_info():
     """获取客户端设备信息"""
     try:
