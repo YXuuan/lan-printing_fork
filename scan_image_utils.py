@@ -64,7 +64,7 @@ CROP_MARGIN_RATIO = 0.01       # 内容框四周保留的边距比例
 
 # JPEG 压缩参数：单页目标上限约2MB，优先保画质，必要时才降分辨率
 JPEG_TARGET_MAX_BYTES = 2 * 1024 * 1024
-JPEG_MIN_QUALITY = 65
+JPEG_MIN_QUALITY = 30  # 最低品质下限；用户可在扫描页选择60~95
 JPEG_MIN_SCALE = 0.35
 JPEG_QUALITY_STEP = 5
 
@@ -575,21 +575,25 @@ def _fit_to_a4(image, dpi=200, background=(255, 255, 255), auto_landscape=True):
     return canvas
 
 
-def _save_jpeg_with_size_limit(image, out_path, max_bytes=JPEG_TARGET_MAX_BYTES):
+def _save_jpeg_with_size_limit(image, out_path, max_bytes=JPEG_TARGET_MAX_BYTES,
+                               max_quality=None):
     """保存JPEG，自动调节质量与分辨率使单页大小不超过 max_bytes。
 
     策略：先在高画质区间降 quality，仍超限才等比缩小尺寸；尽量保持A4比例。
+    max_quality 为用户选择的品质上限(30~100)，None 时用默认 95。
     返回压缩摘要，供调用方记录实际大小、质量与缩放比例。
     """
     if image.mode != 'RGB':
         image = image.convert('RGB')
 
+    top_quality = int(max_quality) if max_quality else 95
+    top_quality = max(JPEG_MIN_QUALITY, min(100, top_quality))
     best = None
     scale = 1.0
     working = image
 
     while True:
-        for quality in range(95, JPEG_MIN_QUALITY - 1, -JPEG_QUALITY_STEP):
+        for quality in range(top_quality, JPEG_MIN_QUALITY - 1, -JPEG_QUALITY_STEP):
             buf = io.BytesIO()
             # 不使用 optimize=True：Pillow 在 subsampling=0 + optimize 组合下
             # 对大尺寸随机纹理图会报 "broken data stream"
@@ -632,7 +636,7 @@ def _save_jpeg_with_size_limit(image, out_path, max_bytes=JPEG_TARGET_MAX_BYTES)
 def process_scan_image(input_path, dpi=200, crop_gray=True, remove_blank=True,
                        output_path=None, compress_jpeg=True,
                        jpeg_max_bytes=JPEG_TARGET_MAX_BYTES,
-                       auto_rotate=False, auto_landscape=True):
+                       auto_rotate=False, auto_landscape=True, jpeg_quality=None):
     """扫描图像后处理主入口。
 
     流程：读取 -> [可选方向检测与旋转] -> 灰底分析 -> 空白页判定 -> 裁剪灰底
@@ -765,7 +769,8 @@ def process_scan_image(input_path, dpi=200, crop_gray=True, remove_blank=True,
         if ext in ('.jpg', '.jpeg'):
             if compress_jpeg:
                 result['compression'] = _save_jpeg_with_size_limit(
-                    image, out_path, max_bytes=jpeg_max_bytes)
+                    image, out_path, max_bytes=jpeg_max_bytes,
+                    max_quality=jpeg_quality)
             else:
                 if image.mode == 'RGBA':
                     image = image.convert('RGB')
