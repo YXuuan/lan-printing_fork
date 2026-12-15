@@ -70,14 +70,51 @@ SCAN_DUPLEX_MAX_PAGES = 50             # ADF双面连续扫描页数上限，防
 VERBOSE_LOG = os.environ.get('LAN_PRINT_DEBUG', '0').strip() in ('1', 'true', 'True', 'yes')
 
 
-def debug_log(*args, **kwargs):
-    """调试日志：仅 VERBOSE_LOG 开启时输出，用于 debug 构建。"""
-    if VERBOSE_LOG:
-        print(*args, **kwargs)
+_DEBUG_LOG_PATH = None
+
+
+def _get_debug_log_path():
+    """延迟解析 debug 日志文件路径（exe 所在目录下的 debug_log.txt）。
+
+    path_manager 在模块后部才定义，故不能在 debug_log 定义处直接引用。
+    """
+    global _DEBUG_LOG_PATH
+    if _DEBUG_LOG_PATH is None:
         try:
-            sys.stdout.flush()
+            _DEBUG_LOG_PATH = path_manager.get_data_path('debug_log.txt')
         except Exception:
-            pass
+            # 兜底：脚本/exe 同目录
+            try:
+                base = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) \
+                    else os.path.dirname(os.path.abspath(__file__))
+                _DEBUG_LOG_PATH = os.path.join(base, 'debug_log.txt')
+            except Exception:
+                _DEBUG_LOG_PATH = os.path.join(os.getcwd(), 'debug_log.txt')
+    return _DEBUG_LOG_PATH
+
+
+def debug_log(*args, **kwargs):
+    """调试日志：仅 VERBOSE_LOG 开启时输出，同时写入 debug_log.txt。
+
+    - 控制台：实时显示（双击 debug bat 的黑窗口）
+    - 文件：exe 同目录 debug_log.txt，便于事后分析
+    """
+    if not VERBOSE_LOG:
+        return
+    print(*args, **kwargs)
+    try:
+        sys.stdout.flush()
+    except Exception:
+        pass
+    try:
+        msg = ' '.join(str(a) for a in args)
+        if kwargs:
+            msg += ' ' + ' '.join('%s=%s' % (k, v) for k, v in kwargs.items())
+        ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        with open(_get_debug_log_path(), 'a', encoding='utf-8') as f:
+            f.write('[%s] %s\n' % (ts, msg))
+    except Exception:
+        pass  # 日志写入失败不应影响主流程
 
 
 # Windows DeviceCapabilities 常量
@@ -10336,6 +10373,11 @@ def check_windows_features():
 
 if __name__ == '__main__':
     try:
+        debug_log('=' * 50)
+        debug_log('DEBUG 会话开始 %s，日志文件: %s'
+                  % (datetime.now().strftime('%Y-%m-%d %H:%M:%S'), _get_debug_log_path()))
+        debug_log('=' * 50)
+
         # 统一的控制台处理逻辑（所有 Windows 版本）
         if hasattr(sys, '_MEIPASS'):
             print(" 检测到exe文件运行模式")
